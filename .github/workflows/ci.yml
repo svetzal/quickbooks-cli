@@ -34,7 +34,7 @@ jobs:
       - run: cargo doc --locked --no-deps
       - name: Identify executable contract and tested revision
         run: |
-          sha256sum contracts/broker-v2.json contracts/qbo-sales-v1.json
+          sha256sum contracts/broker-v2.json contracts/qbo-sales-v1.json contracts/credential-store-v2.rs
           git rev-parse HEAD
       - name: Check runtime package
         run: |

@@ -2,7 +2,7 @@ use anyhow::Result;
 use keyring_core::Error;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-mod secret_service;
+pub(crate) mod secret_service;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 use secret_service::entry;
 

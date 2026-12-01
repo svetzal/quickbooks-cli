@@ -1,4 +1,6 @@
 // Executable contract shared by the CLI's in-process tests and the provider lab.
+use std::collections::HashMap;
+
 pub const SERVICE: &str = "mojility-qbo-cli";
 pub const ACCOUNT: &str = "realm-id";
 
@@ -6,16 +8,17 @@ pub const ACCOUNT: &str = "realm-id";
 pub struct Record {
     pub id: String,
     pub collection: &'static str,
-    pub service: String,
-    pub account: String,
-    pub target: Option<String>,
-    pub application: Option<String>,
     pub value: String,
+    pub label: String,
+    pub attributes: HashMap<String, String>,
 }
+
+pub type Candidate = (String, HashMap<String, String>);
 
 pub trait Fixture {
     fn seed(&self, collection: &'static str, target: Option<&str>, value: &str) -> Record;
     fn records(&self) -> Vec<Record>;
+    fn candidates(&self, error: &anyhow::Error) -> Vec<Candidate>;
 }
 
 pub fn assert_records(fixture: &impl Fixture, expected: &[&Record]) {
@@ -76,11 +79,15 @@ pub fn fresh_write_ignores_other_targetless(fixture: &impl Fixture) {
     let expected = Record {
         id: inserted.id.clone(),
         collection: "default",
-        service: SERVICE.into(),
-        account: ACCOUNT.into(),
-        target: Some("default".into()),
-        application: Some("rust-keyring".into()),
         value: "fresh fixture".into(),
+        // The backend version can appear in the label of a newly created record.
+        label: inserted.label.clone(),
+        attributes: HashMap::from([
+            ("service".into(), SERVICE.into()),
+            ("username".into(), ACCOUNT.into()),
+            ("target".into(), "default".into()),
+            ("application".into(), "rust-keyring".into()),
+        ]),
     };
     assert_records(fixture, &[&outside, &expected]);
     assert_eq!(get_realm_id().unwrap().as_deref(), Some("fresh fixture"));
@@ -90,7 +97,48 @@ pub fn fresh_write_ignores_other_targetless(fixture: &impl Fixture) {
     assert_eq!(get_realm_id().unwrap(), None);
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum MetadataRead {
+    Attributes,
+    Label,
+}
+
+pub trait MetadataFaults: Fixture {
+    fn inject_failure(&self, read: MetadataRead);
+    fn assert_storage_error(&self, error: &anyhow::Error, read: MetadataRead);
+}
+
 pub fn duplicate_matches(fixture: &impl Fixture, tagged: bool) {
+    check_duplicate_matches(fixture, tagged, |operation, records| {
+        let error = operation().unwrap_err();
+        let mut candidates = fixture.candidates(&error);
+        candidates.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            candidates,
+            records.map(|record| (record.label.clone(), record.attributes.clone()))
+        );
+        assert_records(fixture, &records);
+    });
+}
+
+pub fn duplicate_metadata_failures(fixture: &impl MetadataFaults, tagged: bool) {
+    check_duplicate_matches(fixture, tagged, |operation, records| {
+        for read in [MetadataRead::Attributes, MetadataRead::Label] {
+            fixture.inject_failure(read);
+            let error = operation().unwrap_err();
+            fixture.assert_storage_error(&error, read);
+            assert_records(fixture, &records);
+        }
+    });
+}
+
+type CredentialOperation = fn() -> anyhow::Result<()>;
+
+fn check_duplicate_matches(
+    fixture: &impl Fixture,
+    tagged: bool,
+    mut check: impl FnMut(CredentialOperation, [&Record; 2]),
+) {
     use crate::secrets::{delete_all, get_realm_id, set_realm_id};
 
     let target = tagged.then_some("default");
@@ -102,20 +150,13 @@ pub fn duplicate_matches(fixture: &impl Fixture, tagged: bool) {
     );
     assert_records(fixture, &[&first, &second]);
 
-    let operations: [fn() -> anyhow::Result<()>; 3] = [
+    let operations: [CredentialOperation; 3] = [
         || get_realm_id().map(drop),
         || set_realm_id("must not be stored"),
         delete_all,
     ];
     for operation in operations {
-        let error = operation().unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .starts_with("Entry is matched by 2 credentials"),
-            "{error}"
-        );
-        assert_records(fixture, &[&first, &second]);
+        check(operation, [&first, &second]);
     }
 }
 
