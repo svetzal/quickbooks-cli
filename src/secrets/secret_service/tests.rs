@@ -1,12 +1,16 @@
-use std::{cell::RefCell, collections::HashSet, marker::PhantomData};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    marker::PhantomData,
+};
 
 use dbus_secret_service::SearchItemsResult;
 
 use super::{Attributes, ServiceError};
 
-#[path = "../../../contracts/credential-store-v1.rs"]
+#[path = "../../../contracts/credential-store-v2.rs"]
 mod contract;
-use contract::{ACCOUNT, Fixture, Record, SERVICE};
+use contract::{ACCOUNT, Candidate, Fixture, MetadataFaults, MetadataRead, Record, SERVICE};
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
@@ -50,31 +54,70 @@ impl Drop for FakeProvider {
 
 impl Fixture for FakeProvider {
     fn seed(&self, collection: &'static str, target: Option<&str>, value: &str) -> Record {
-        insert(collection, SERVICE, ACCOUNT, target, None, value)
+        let label = format!("Synthetic {value} label");
+        let mut attributes = HashMap::from([
+            ("service", SERVICE),
+            ("username", ACCOUNT),
+            ("fixture", value),
+        ]);
+        attributes.extend(target.map(|target| ("target", target)));
+        insert(collection, &label, attributes, value)
     }
 
     fn records(&self) -> Vec<Record> {
         STATE.with_borrow(|state| state.records.clone())
     }
+
+    fn candidates(&self, error: &anyhow::Error) -> Vec<Candidate> {
+        error
+            .downcast_ref::<super::AmbiguousCredentials>()
+            .unwrap_or_else(|| panic!("expected candidate metadata, got {error}"))
+            .0
+            .iter()
+            .map(|candidate| (candidate.label.clone(), candidate.attributes.clone()))
+            .collect()
+    }
+}
+
+impl MetadataFaults for FakeProvider {
+    fn inject_failure(&self, read: MetadataRead) {
+        match read {
+            MetadataRead::Attributes => fail_next("attributes", ServiceError::Locked),
+            MetadataRead::Label => fail_next("label", ServiceError::Prompt),
+        }
+    }
+
+    fn assert_storage_error(&self, error: &anyhow::Error, read: MetadataRead) {
+        let Some(keyring_core::Error::NoStorageAccess(cause)) = error.downcast_ref() else {
+            panic!("expected storage access error reading {read:?}, got {error}");
+        };
+        assert!(
+            matches!(
+                (read, cause.downcast_ref()),
+                (MetadataRead::Attributes, Some(ServiceError::Locked))
+                    | (MetadataRead::Label, Some(ServiceError::Prompt))
+            ),
+            "unexpected provider cause reading {read:?}: {cause}"
+        );
+    }
 }
 
 fn insert(
     collection: &'static str,
-    service: &str,
-    account: &str,
-    target: Option<&str>,
-    application: Option<&str>,
+    label: &str,
+    attributes: Attributes<'_>,
     value: &str,
 ) -> Record {
     STATE.with_borrow_mut(|state| {
         let record = Record {
             id: state.next_id.to_string(),
             collection,
-            service: service.into(),
-            account: account.into(),
-            target: target.map(str::to_owned),
-            application: application.map(str::to_owned),
             value: value.into(),
+            label: label.into(),
+            attributes: attributes
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into()))
+                .collect(),
         };
         state.next_id += 1;
         if state.lock_new_items_outside_default && collection == "other" {
@@ -151,7 +194,7 @@ impl Collection {
 
     pub(super) fn create_item(
         &self,
-        _label: &str,
+        label: &str,
         attributes: Attributes<'_>,
         value: &[u8],
         replace: bool,
@@ -167,10 +210,8 @@ impl Collection {
         }
         let record = insert(
             "default",
-            attributes["service"],
-            attributes["username"],
-            attributes.get("target").copied(),
-            attributes.get("application").copied(),
+            label,
+            attributes,
             std::str::from_utf8(value).unwrap(),
         );
         Ok(Item {
@@ -187,11 +228,11 @@ fn search(collection: Option<&str>, attributes: Attributes<'_>) -> Vec<Item<'sta
             .iter()
             .filter(|record| {
                 collection.is_none_or(|name| record.collection == name)
-                    && attributes.iter().all(|(&name, &value)| match name {
-                        "service" => record.service == value,
-                        "username" => record.account == value,
-                        "target" => record.target.as_deref() == Some(value),
-                        _ => panic!("unknown search attribute {name}"),
+                    && attributes.iter().all(|(&name, value)| {
+                        record
+                            .attributes
+                            .get(name)
+                            .is_some_and(|stored| stored == value)
                     })
             })
             .map(|record| Item {
@@ -203,6 +244,27 @@ fn search(collection: Option<&str>, attributes: Attributes<'_>) -> Vec<Item<'sta
 }
 
 impl Item<'_> {
+    pub(super) fn get_attributes(&self) -> Result<HashMap<String, String>, ServiceError> {
+        check("attributes")?;
+        self.read_metadata(|record| record.attributes.clone())
+    }
+
+    pub(super) fn get_label(&self) -> Result<String, ServiceError> {
+        check("label")?;
+        self.read_metadata(|record| record.label.clone())
+    }
+
+    fn read_metadata<T>(&self, read: impl FnOnce(&Record) -> T) -> Result<T, ServiceError> {
+        STATE.with_borrow(|state| {
+            state
+                .records
+                .iter()
+                .find(|record| record.id == self.id)
+                .map(read)
+                .ok_or(ServiceError::NoResult)
+        })
+    }
+
     pub(super) fn get_secret(&self) -> Result<Vec<u8>, ServiceError> {
         check("read")?;
         if STATE.with_borrow(|state| state.locked_items.contains(&self.id)) {
@@ -290,6 +352,15 @@ fn duplicates_split_between_locked_and_unlocked_are_rejected() {
     // Mark every item in the other collection as locked, including newly seeded entries.
     STATE.with_borrow_mut(|state| state.lock_new_items_outside_default = true);
     contract::duplicate_matches(&provider, true);
+}
+
+#[test]
+fn duplicate_metadata_read_errors_preserve_every_record() {
+    for tagged in [false, true] {
+        let provider = FakeProvider;
+        STATE.with_borrow_mut(|state| state.lock_new_items_outside_default = tagged);
+        contract::duplicate_metadata_failures(&provider, tagged);
+    }
 }
 
 #[test]
@@ -394,10 +465,15 @@ fn logout_visits_accounts_in_order_and_stops_at_the_first_provider_error() {
     assert_eq!(records.len(), expected.len());
     for (record, (account, value)) in records.iter().zip(expected) {
         assert_eq!(record.collection, "default");
-        assert_eq!(record.service, SERVICE);
-        assert_eq!(record.account, account);
-        assert_eq!(record.target.as_deref(), Some("default"));
-        assert_eq!(record.application.as_deref(), Some("rust-keyring"));
+        assert_eq!(
+            record.attributes,
+            HashMap::from([
+                ("service".into(), SERVICE.into()),
+                ("username".into(), account.into()),
+                ("target".into(), "default".into()),
+                ("application".into(), "rust-keyring".into()),
+            ])
+        );
         assert_eq!(record.value, value);
     }
 

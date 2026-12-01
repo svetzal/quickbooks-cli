@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use dbus_secret_service::Error as ServiceError;
 use keyring_core::Error;
 
@@ -92,10 +92,10 @@ impl Entry<'_> {
         tagged.insert("target", "default");
         let found = session.search_items(tagged).map_err(storage_error)?;
         let matches = found
-            .unlocked
+            .locked
             .into_iter()
-            .map(|item| (item, false))
-            .chain(found.locked.into_iter().map(|item| (item, true)));
+            .map(|item| (item, true))
+            .chain(found.unlocked.into_iter().map(|item| (item, false)));
         if let Some((item, locked)) = unique(matches)? {
             if locked {
                 item.unlock().map_err(storage_error)?;
@@ -109,17 +109,32 @@ impl Entry<'_> {
         let found = collection
             .search_items(self.attributes())
             .map_err(storage_error)?;
-        unique(found.into_iter())?.map(operation).transpose()
+        unique(found.into_iter().map(|item| (item, false)))?
+            .map(|(item, _)| operation(item))
+            .transpose()
     }
 }
 
-fn unique<T>(mut matches: impl Iterator<Item = T>) -> Result<Option<T>> {
-    let first = matches.next();
-    let additional = matches.count();
-    if additional != 0 {
-        bail!("Entry is matched by {} credentials", additional + 1);
-    }
-    Ok(first)
+fn unique<'a>(
+    mut matches: impl Iterator<Item = (Item<'a>, bool)>,
+) -> Result<Option<(Item<'a>, bool)>> {
+    let Some(first) = matches.next() else {
+        return Ok(None);
+    };
+    let Some(second) = matches.next() else {
+        return Ok(Some(first));
+    };
+
+    let candidates = [first, second]
+        .into_iter()
+        .chain(matches)
+        .map(|(item, _)| {
+            let attributes = item.get_attributes().map_err(storage_error)?;
+            let label = item.get_label().map_err(storage_error)?;
+            Ok(Candidate { label, attributes })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Err(AmbiguousCredentials(candidates).into())
 }
 
 fn connect() -> Result<Session> {
@@ -138,3 +153,33 @@ fn storage_error(error: ServiceError) -> Error {
 fn platform_failure(error: ServiceError) -> Error {
     Error::PlatformFailure(Box::new(error))
 }
+
+#[derive(Debug)]
+pub(crate) struct AmbiguousCredentials(pub(crate) Vec<Candidate>);
+
+pub(crate) struct Candidate {
+    pub(crate) label: String,
+    pub(crate) attributes: HashMap<String, String>,
+}
+
+impl std::fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Candidate")
+            .field("label", &self.label)
+            .field("attributes", &self.attributes)
+            .finish()
+    }
+}
+
+impl std::fmt::Display for AmbiguousCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Entry is matched by {} credentials: {:?}",
+            self.0.len(),
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AmbiguousCredentials {}

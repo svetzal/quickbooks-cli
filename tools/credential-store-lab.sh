@@ -20,35 +20,43 @@ case "$revision" in
             tar -x -C "$lab/source"
         ;;
 esac
-cp "$repo/contracts/credential-store-v1.rs" "$lab/source/contracts/"
+mkdir -p "$lab/source/contracts"
+cp "$repo/contracts/credential-store-v2.rs" "$lab/source/contracts/"
 cp "$repo/tools/credential-store-lab.rs" "$lab/source/src/credential_store_lab.rs"
 cd "$lab/source"
 rustc --version
-sha256sum contracts/credential-store-v1.rs Cargo.toml Cargo.lock src/secrets.rs
+sha256sum contracts/credential-store-v2.rs Cargo.toml Cargo.lock src/secrets.rs
 if [[ -d src/secrets ]]; then
     find src/secrets -name '*.rs' -print0 | sort -z | xargs -0 sha256sum
 fi
+features=()
 if rg -q '^keyring = ' Cargo.toml; then
     # Expose the already-locked transitive transport to the lab fixture driver.
     printf '\ndbus-secret-service = "=4.1.0"\n' >> Cargo.toml
-    cargo update --offline -p qbo
+    features=(--features legacy-keyring)
 fi
 cat >> Cargo.toml <<'TOML'
+
+# Expose the already-locked D-Bus connection for GNOME fixture setup.
+[dependencies.dbus]
+version = "=0.9.11"
+
+[features]
+legacy-keyring = []
 
 [[bin]]
 name = "credential-store-lab"
 path = "src/credential_store_lab.rs"
 TOML
+cargo update --offline -p qbo
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$lab/target}
-cargo build --locked --bin credential-store-lab
+cargo build --locked --bin credential-store-lab "${features[@]}"
 
 gnome-keyring-daemon --version
 env -u GNOME_KEYRING_CONTROL -u DBUS_SESSION_BUS_ADDRESS \
     HOME="$lab/home" XDG_CONFIG_HOME="$lab/home/config" XDG_DATA_HOME="$lab/home/data" \
     XDG_CACHE_HOME="$lab/home/cache" XDG_RUNTIME_DIR="$lab/runtime" \
     dbus-run-session -- bash -euo pipefail -c '
-        printf %s synthetic-lab-unlock | gnome-keyring-daemon --unlock --components=secrets --control-directory="$XDG_RUNTIME_DIR/keyring"
-        gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets --method org.freedesktop.Secret.Service.SetAlias default /org/freedesktop/secrets/collection/login
         # Capture only OpenSession calls. Other methods can carry secrets.
         coproc TRACE { exec stdbuf -oL dbus-monitor --monitor "type=method_call,interface=org.freedesktop.Secret.Service,member=OpenSession"; }
         trace_pid=$TRACE_PID

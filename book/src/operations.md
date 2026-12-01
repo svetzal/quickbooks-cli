@@ -56,9 +56,12 @@ The CLI uses service `mojility-qbo-cli` with accounts `client-secret`,
 it opens a plain session with the local Secret Service over D-Bus. It first
 looks across all collections for the service and username with `target=default`.
 If that search has zero matches, it looks in the default collection using
-service and username alone. Multiple matches in the selected scope produce
-an error. Rotation updates the selected entry in place. New entries go into
-the default collection with `target=default`.
+service and username alone. If lookup, rotation or deletion finds multiple
+matches in the selected scope, it reports each item's label and attributes.
+If the provider fails to read either field, the CLI reports the storage error
+with the provider's cause. Both errors leave the matched records intact.
+Rotation updates a unique entry in place. New entries go into the default
+collection with `target=default`.
 
 Work item `wi_be757193fe4e615777daee0f` retired the expired `keyring` hold.
 Keep the explicit Apple store with `keyring-core` and the direct
@@ -71,42 +74,61 @@ fallback. Run the executable contract when updating credential dependencies.
 
 ### Backend verification
 
-The `cargo test --locked` gate exercises
-`contracts/credential-store-v1.rs` through the CLI credential API and an
-in-process provider double that accepts plain sessions and rejects DH.
-The isolated provider lab runs the same contract through the real D-Bus
-transport. Run it on Linux with the normal Rust build prerequisites, Bash,
-GNOME Keyring, `gdbus`, `dbus-run-session` and `dbus-monitor`. Each invocation
-creates a private session bus and a disposable home, seeds synthetic entries
-and monitors only `OpenSession` calls.
+The `cargo test --locked` gate runs `contracts/credential-store-v2.rs` through
+the CLI credential API with an in-process Secret Service double. The same
+contract runs against GNOME Keyring in the isolated Linux provider lab.
+The lab requires Bash, GNOME Keyring, `gdbus`, `dbus-run-session` and
+`dbus-monitor` in addition to the usual Rust build prerequisites. Each run
+uses a private bus and disposable home with synthetic records. The monitor
+captures only `OpenSession` calls. The fixture uses GNOME's noninteractive
+unlock method to read records between mixed-lock operations, then restores
+the lock before the next CLI call.
 
 ```sh
-RUSTUP_TOOLCHAIN=1.99.1 tools/credential-store-lab.sh d94bd5dc1193ce9f2448007aaf464eb095fdfc50
-RUSTUP_TOOLCHAIN=1.99.1 tools/credential-store-lab.sh working-tree
+rustup run 1.99.1 tools/credential-store-lab.sh d94bd5dc1193ce9f2448007aaf464eb095fdfc50
+rustup run 1.99.1 tools/credential-store-lab.sh working-tree
 ```
 
-The v1 contract SHA-256 was
-`37e2cb497c75df78f3a4d4bb859d85642d292b8c6af0a54c8b1e69d2706c91d3`.
-On Ubuntu 24.04.4 with GNOME Keyring 46.1 and Rust 1.99.1, the legacy commit
-above and the replacement working tree based on it both passed. The
-replacement lockfile SHA-256 was
+Contract v2 SHA-256 is
+`7fb5fde2d4621999835ed3f030003f02138760db7486dd06738601fc96813963`.
+Verification used Rust 1.99.1 on Ubuntu 24.04.4 with these revisions.
+
+| Revision | In-process duplicate diagnostics | GNOME Keyring 46.1 lab |
+| --- | --- | --- |
+| `d94bd5dc1193ce9f2448007aaf464eb095fdfc50` with keyring 3.6.3 | Passed with the legacy provider import substituted by the double | Passed, 88 plain sessions |
+| `b67b71d2b6eb62897b32640518b9d353c5727caf` count-only implementation | Rejected by the mixed-lock probe because the error omitted candidate metadata | |
+| Corrected working tree over `b67b71d2b6eb62897b32640518b9d353c5727caf` | Passed | Passed, 78 plain sessions |
+
+The corrected Secret Service source SHA-256 was
+`7903a60392d6e9916f383fc3ebe76f6b02f07ed78fec0b2d62c5eb3db195ac4a`.
+The corrected lockfile SHA-256 was
 `ce3e6d5eb9fb016d683507ecd3c1c11bee7db4a0b975c79e81477a7ec171065b`.
-The lab observed `plain` on all 76 legacy and 67 replacement session openings,
-including the fixture driver's session.
 
-Both paths rotated isolated tagged, targetless and differently tagged matches
-without changing their object paths. With coexisting entries, rotation
-updated `session/2` and deletion removed it, leaving the original `login/4`
-entry readable by fallback. With only the targetless `session/3` entry
-present, lookup reported absence and deletion left it intact. A fresh write
-created `login/5` with the expected service, username, `target=default` and
-`application=rust-keyring`. Duplicates in either search scope retained
-both identities and values after rejected reads, writes and deletes.
-Removing the default collection produced a storage access error.
+Both in-process runs exercised duplicate lookup, update and deletion in each
+search scope, with mixed locked and unlocked tagged records. Fault injection
+separately returned a locked error reading attributes and a prompt error
+reading labels. Each operation propagated the storage error with its original
+provider cause and preserved every record's identity, metadata and value.
 
-The legacy and replacement credential modules were type-checked for macOS,
-iOS, FreeBSD and the Windows fallback. Source review confirmed the macOS User
-(login) Keychain and iOS generic-password API, the same Secret Service
-selection on FreeBSD and OpenBSD, and nonpersistent entries on fallback
-targets. OpenBSD was checked by source and target dependency resolution.
-Linux was the only native provider run.
+Both real-provider runs verified duplicate errors against the actual labels
+and attributes in both search scopes, including a tagged pair split between
+locked and unlocked collections. Both verified record preservation after
+every rejection. They also verified tagged precedence, default-collection
+fallback, in-place rotation, fresh writes, deletion, missing entries and the
+storage error when the default collection is absent. Session counts include
+the fixture driver's calls. The metadata failures were injected in-process.
+
+Both credential modules also type-checked for `aarch64-apple-darwin` with
+Rust 1.100.1. macOS selects the User (login) Keychain. The prior migration
+type-checked iOS, FreeBSD and the Windows fallback, and checked OpenBSD by
+source and target dependency resolution. iOS uses generic passwords,
+FreeBSD and OpenBSD select the same Secret Service adapter, and fallback
+targets use nonpersistent entries. Native-provider verification ran on Linux.
+
+All six repository gates passed on the corrected working tree.
+`cargo audit --deny warnings` scanned 239 locked crate dependencies with
+RustSec database revision `de4a3c7e9234de943aab02d2def9a317873c6dc4`.
+It reported no advisories or denied warnings. The broker audit checked its
+seven pinned direct and transitive Python runtime packages using
+`pip-audit` and reported no known vulnerabilities. The Python audit covers
+runtime dependencies. Neither audit used advisory suppressions.
