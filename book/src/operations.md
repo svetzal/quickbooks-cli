@@ -74,61 +74,94 @@ fallback. Run the executable contract when updating credential dependencies.
 
 ### Backend verification
 
-The `cargo test --locked` gate runs `contracts/credential-store-v2.rs` through
-the CLI credential API with an in-process Secret Service double. The same
-contract runs against GNOME Keyring in the isolated Linux provider lab.
-The lab requires Bash, GNOME Keyring, `gdbus`, `dbus-run-session` and
+The `cargo test --locked` and `credential-legacy-replay` gates run the same
+versioned contract through the CLI's `get_realm_id`, `set_realm_id` and
+`delete_all` functions. On Linux, run them from a checkout with Git history
+using the project's Rust and D-Bus build prerequisites, Bash and Python 3.
+
+```sh
+rustup run 1.99.1 cargo test --locked secrets::secret_service::tests
+rustup run 1.99.1 tools/credential-store-replay.sh
+```
+
+The replay runner extracts the legacy CLI source and lockfile from Git and
+checks the locked registry versions of keyring (3.6.3) and dbus-secret-service
+(4.1.0). It substitutes the Secret Service transport in a temporary build,
+using the same in-process provider as the replacement tests and retaining the
+upstream transport error type. The legacy CLI and keyring's lookup and error
+handling run unchanged. The replay manifest and transport substitution exist
+only in the temporary build.
+
+Both implementations reported each ambiguous candidate's label and full
+attributes. In tagged and default-collection fallback searches, each of the
+three CLI operations propagated a storage-access error containing the
+original provider cause. The shared provider returned `Locked` for attribute
+reads and `Prompt` for label reads. Every operation compared the record IDs,
+collections, labels, full attributes and synthetic values before and after
+the rejection. The tagged cases included both a locked and an unlocked match.
+
+The same contract also runs against GNOME Keyring in the isolated Linux
+provider lab. It requires Bash, GNOME Keyring, `gdbus`, `dbus-run-session` and
 `dbus-monitor` in addition to the usual Rust build prerequisites. Each run
-uses a private bus and disposable home with synthetic records. The monitor
-captures only `OpenSession` calls. The fixture uses GNOME's noninteractive
-unlock method to read records between mixed-lock operations, then restores
-the lock before the next CLI call.
+uses a private bus, a disposable home and synthetic records. The monitor
+captures only `OpenSession` calls. The fixture temporarily unlocks the
+collection to inspect records and restores the lock before the next CLI call.
 
 ```sh
 rustup run 1.99.1 tools/credential-store-lab.sh d94bd5dc1193ce9f2448007aaf464eb095fdfc50
 rustup run 1.99.1 tools/credential-store-lab.sh working-tree
 ```
 
-Contract v2 SHA-256 is
-`7fb5fde2d4621999835ed3f030003f02138760db7486dd06738601fc96813963`.
-Verification used Rust 1.99.1 on Ubuntu 24.04.4 with these revisions.
+The lab verified tagged precedence, fallback, in-place rotation, fresh writes,
+deletion, missing entries, and the storage error when the default collection
+is absent. It also verified candidate labels, attributes and record
+preservation in both search scopes, including mixed lock states. Attribute
+and label faults were covered by in-process injection. Native provider
+testing covered GNOME Keyring on Linux. macOS still selects the User (login)
+Keychain with the same service and account names. The prior migration
+type-checked macOS, iOS, FreeBSD and the Windows fallback, and checked OpenBSD
+by source and target dependency resolution.
 
-| Revision | In-process duplicate diagnostics | GNOME Keyring 46.1 lab |
+#### Verification for work item `wi_be757193fe4e615777daee0f`
+
+Tested on Ubuntu 24.04.4 with Rust 1.99.1 and GNOME Keyring 46.1. The replacement
+candidate is the working tree over preserved commit
+`bf98b169339bdddbdcfeb1b974c65b4360ac2ee1`, based on main at
+`d94bd5dc1193ce9f2448007aaf464eb095fdfc50`.
+
+| Revision | In-process credential contract | GNOME Keyring lab |
 | --- | --- | --- |
-| `d94bd5dc1193ce9f2448007aaf464eb095fdfc50` with keyring 3.6.3 | Passed with the legacy provider import substituted by the double | Passed, 88 plain sessions |
-| `b67b71d2b6eb62897b32640518b9d353c5727caf` count-only implementation | Rejected by the mixed-lock probe because the error omitted candidate metadata | |
-| Corrected working tree over `b67b71d2b6eb62897b32640518b9d353c5727caf` | Passed | Passed, 78 plain sessions |
+| Legacy `d94bd5dc1193ce9f2448007aaf464eb095fdfc50` with keyring 3.6.3 | Passed all 4 replay tests | Passed, 90 plain sessions |
+| Replacement over `bf98b169339bdddbdcfeb1b974c65b4360ac2ee1` | Passed, including all 12 metadata-fault cases | Passed, 80 plain sessions |
+| Count-only `b67b71d2b6eb62897b32640518b9d353c5727caf` | Rejected, exit 101. Returned only the duplicate count where the contract required candidate metadata or the original provider error. | |
 
-The corrected Secret Service source SHA-256 was
-`7903a60392d6e9916f383fc3ebe76f6b02f07ed78fec0b2d62c5eb3db195ac4a`.
-The corrected lockfile SHA-256 was
-`ce3e6d5eb9fb016d683507ecd3c1c11bee7db4a0b975c79e81477a7ec171065b`.
+Session counts include calls from the fixture driver. The count-only check
+used the archived lookup with the same test transport and contract. The
+replacement passed the three credential duplicate tests.
 
-Both in-process runs exercised duplicate lookup, update and deletion in each
-search scope, with mixed locked and unlocked tagged records. Fault injection
-separately returned a locked error reading attributes and a prompt error
-reading labels. Each operation propagated the storage error with its original
-provider cause and preserved every record's identity, metadata and value.
+| Input | SHA-256 |
+| --- | --- |
+| Contract v2, `contracts/credential-store-v2.rs` | `4db82ff43c1e7a8f05d63ea11cad600d099b59335d43c6ce169c322e2a30220d` |
+| Shared fixture types, `contracts/credential-store-fixture.rs` | `7d244d71d27c6cb0ccfa811bf0244dc1672292155865be67554b3500b05f2082` |
+| Replacement Secret Service adapter | `862f9b0ee03a055f1a5da17c7ed3653e20bb1d633dda05fc291d226b12f2e28b` |
+| Replacement `Cargo.lock` | `ce3e6d5eb9fb016d683507ecd3c1c11bee7db4a0b975c79e81477a7ec171065b` |
 
-Both real-provider runs verified duplicate errors against the actual labels
-and attributes in both search scopes, including a tagged pair split between
-locked and unlocked collections. Both verified record preservation after
-every rejection. They also verified tagged precedence, default-collection
-fallback, in-place rotation, fresh writes, deletion, missing entries and the
-storage error when the default collection is absent. Session counts include
-the fixture driver's calls. The metadata failures were injected in-process.
+| Required gate | Candidate result |
+| --- | --- |
+| `format` | Passed |
+| `lint` | Passed with warnings denied |
+| `test` | Passed, 52 tests |
+| `credential-legacy-replay` | Passed, 4 tests |
+| `broker-test` | Passed, 13 tests |
+| `rust-audit` | Passed, no advisories or denied warnings across 239 locked crate dependencies |
+| `python-audit` | Passed, no known vulnerabilities across 7 pinned broker runtime dependencies |
 
-Both credential modules also type-checked for `aarch64-apple-darwin` with
-Rust 1.100.1. macOS selects the User (login) Keychain. The prior migration
-type-checked iOS, FreeBSD and the Windows fallback, and checked OpenBSD by
-source and target dependency resolution. iOS uses generic passwords,
-FreeBSD and OpenBSD select the same Secret Service adapter, and fallback
-targets use nonpersistent entries. Native-provider verification ran on Linux.
+The Rust audit used RustSec database revision
+`de4a3c7e9234de943aab02d2def9a317873c6dc4`. The Python audit used `pip-audit`
+on the pinned direct and transitive runtime dependency export. Both checks
+ran with the project's audit configuration.
 
-All six repository gates passed on the corrected working tree.
-`cargo audit --deny warnings` scanned 239 locked crate dependencies with
-RustSec database revision `de4a3c7e9234de943aab02d2def9a317873c6dc4`.
-It reported no advisories or denied warnings. The broker audit checked its
-seven pinned direct and transitive Python runtime packages using
-`pip-audit` and reported no known vulnerabilities. The Python audit covers
-runtime dependencies. Neither audit used advisory suppressions.
+The supplemental `cargo deny check` passed advisories, bans and sources. Its
+default license check exited 4 because the repository has no Cargo Deny
+license policy. It flagged licenses including MIT and Unicode-3.0 as lacking
+an explicit allow entry.

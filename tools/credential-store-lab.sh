@@ -21,11 +21,12 @@ case "$revision" in
         ;;
 esac
 mkdir -p "$lab/source/contracts"
-cp "$repo/contracts/credential-store-v2.rs" "$lab/source/contracts/"
+cp "$repo"/contracts/credential-store-{v2,fixture}.rs "$lab/source/contracts/"
 cp "$repo/tools/credential-store-lab.rs" "$lab/source/src/credential_store_lab.rs"
+cp "$repo/tools/credential-store-legacy-errors.rs" "$lab/source/src/credential_store_legacy_errors.rs"
 cd "$lab/source"
 rustc --version
-sha256sum contracts/credential-store-v2.rs Cargo.toml Cargo.lock src/secrets.rs
+sha256sum contracts/credential-store-{v2,fixture}.rs Cargo.toml Cargo.lock src/secrets.rs
 if [[ -d src/secrets ]]; then
     find src/secrets -name '*.rs' -print0 | sort -z | xargs -0 sha256sum
 fi
