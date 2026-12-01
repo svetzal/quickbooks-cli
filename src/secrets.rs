@@ -1,5 +1,15 @@
 use anyhow::Result;
-use keyring::Entry;
+use keyring_core::Error;
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+mod secret_service;
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+use secret_service::entry;
+
+#[cfg(target_os = "ios")]
+mod ios;
+#[cfg(target_os = "ios")]
+use ios::entry;
 
 const SERVICE: &str = "mojility-qbo-cli";
 const CLIENT_SECRET: &str = "client-secret";
@@ -13,11 +23,7 @@ pub fn set_realm_id(value: &str) -> Result<()> {
 }
 
 pub fn get_realm_id() -> Result<Option<String>> {
-    match entry(REALM_ID)?.get_password() {
-        Ok(value) => Ok(Some(value)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(error.into()),
-    }
+    optional(entry(REALM_ID)?.get_password())
 }
 
 pub fn set_client_secret(secret: &str) -> Result<()> {
@@ -26,7 +32,7 @@ pub fn set_client_secret(secret: &str) -> Result<()> {
 }
 
 pub fn get_client_secret() -> Result<String> {
-    Ok(entry(CLIENT_SECRET)?.get_password()?)
+    get_password(CLIENT_SECRET)
 }
 
 pub fn set_access_token(token: &str) -> Result<()> {
@@ -40,28 +46,52 @@ pub fn set_refresh_token(token: &str) -> Result<()> {
 }
 
 pub fn get_refresh_token() -> Result<String> {
-    Ok(entry(REFRESH_TOKEN)?.get_password()?)
+    get_password(REFRESH_TOKEN)
 }
 
 pub fn has_refresh_token() -> Result<bool> {
-    match entry(REFRESH_TOKEN)?.get_password() {
-        Ok(_) => Ok(true),
-        Err(keyring::Error::NoEntry) => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+    Ok(optional(entry(REFRESH_TOKEN)?.get_password())?.is_some())
 }
 
 pub fn delete_all() -> Result<()> {
     for account in [CLIENT_SECRET, ACCESS_TOKEN, REFRESH_TOKEN, REALM_ID] {
-        match entry(account)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(error) => return Err(error.into()),
-        }
+        optional(entry(account)?.delete_credential())?;
     }
 
     Ok(())
 }
 
-fn entry(account: &str) -> Result<Entry> {
-    Ok(Entry::new(SERVICE, account)?)
+fn get_password(account: &str) -> Result<String> {
+    let password = entry(account)?.get_password()?;
+    Ok(password)
+}
+
+fn optional<T>(result: std::result::Result<T, impl Into<anyhow::Error>>) -> Result<Option<T>> {
+    match result.map_err(Into::into) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if matches!(error.downcast_ref(), Some(Error::NoEntry)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn entry(account: &str) -> Result<keyring_core::Entry> {
+    use apple_native_keyring_store::keychain::{Cred, MacKeychainDomain};
+
+    Ok(Cred::build(MacKeychainDomain::User, SERVICE, account)?)
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd"
+)))]
+fn entry(account: &str) -> Result<keyring_core::Entry> {
+    use std::sync::Arc;
+
+    // The legacy fallback only held a password for the lifetime of each entry.
+    let store: Arc<keyring_core::CredentialStore> = keyring_core::mock::Store::new()?;
+    Ok(keyring_core::Entry::new_in_store(&store, SERVICE, account)?)
 }

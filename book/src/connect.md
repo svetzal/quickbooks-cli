@@ -6,8 +6,10 @@ financial advice or train AI models. QuickBooks remains the source of truth.
 
 Build with Rust 2024 tooling (verification uses Rust 1.99.1). The project does
 not yet declare an MSRV. On Linux, install `pkg-config` and `libdbus-1-dev`
-first. macOS uses Keychain; Linux uses the configured Secret Service, which
-must be available and unlocked. No plaintext token storage is supported.
+first. macOS uses the login Keychain. Linux, FreeBSD and OpenBSD use the
+configured Secret Service, which must be available and permit access to the
+entries. Existing Keychain and Secret Service entries keep their identities.
+No plaintext token storage is supported.
 
 ```sh
 cargo install --locked --path .

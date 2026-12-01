@@ -48,3 +48,65 @@ README for the owner-operated deployment and remaining sandbox checks.
 
 For read-only accounting lookups and separately approved sandbox document
 creation/sending, see [Review estimates and invoices](sales.md).
+
+## Credential backend maintenance
+
+The CLI uses service `mojility-qbo-cli` with accounts `client-secret`,
+`access-token`, `refresh-token` and `realm-id`. On Linux, FreeBSD and OpenBSD,
+it opens a plain session with the local Secret Service over D-Bus. It first
+looks across all collections for the service and username with `target=default`.
+If that search has zero matches, it looks in the default collection using
+service and username alone. Multiple matches in the selected scope produce
+an error. Rotation updates the selected entry in place. New entries go into
+the default collection with `target=default`.
+
+Work item `wi_be757193fe4e615777daee0f` retired the expired `keyring` hold.
+Keep the explicit Apple store with `keyring-core` and the direct
+`dbus-secret-service` transport during nightly dependency maintenance. The
+`keyring` 4.2.0 default Linux path resolves through `secret-service` 5.2.0 and
+`zbus` 5, bringing in the crates flagged by RustSec advisories
+`RUSTSEC-2026-0370`, `RUSTSEC-2026-0371` and `RUSTSEC-2026-0372`. The separate
+`dbus-secret-service-keyring-store` 1.1.0 uses DH and lacks the default-collection
+fallback. Run the executable contract when updating credential dependencies.
+
+### Backend verification
+
+The `cargo test --locked` gate exercises
+`contracts/credential-store-v1.rs` through the CLI credential API and an
+in-process provider double that accepts plain sessions and rejects DH.
+The isolated provider lab runs the same contract through the real D-Bus
+transport. Run it on Linux with the normal Rust build prerequisites, Bash,
+GNOME Keyring, `gdbus`, `dbus-run-session` and `dbus-monitor`. Each invocation
+creates a private session bus and a disposable home, seeds synthetic entries
+and monitors only `OpenSession` calls.
+
+```sh
+RUSTUP_TOOLCHAIN=1.99.1 tools/credential-store-lab.sh d94bd5dc1193ce9f2448007aaf464eb095fdfc50
+RUSTUP_TOOLCHAIN=1.99.1 tools/credential-store-lab.sh working-tree
+```
+
+The v1 contract SHA-256 was
+`37e2cb497c75df78f3a4d4bb859d85642d292b8c6af0a54c8b1e69d2706c91d3`.
+On Ubuntu 24.04.4 with GNOME Keyring 46.1 and Rust 1.99.1, the legacy commit
+above and the replacement working tree based on it both passed. The
+replacement lockfile SHA-256 was
+`ce3e6d5eb9fb016d683507ecd3c1c11bee7db4a0b975c79e81477a7ec171065b`.
+The lab observed `plain` on all 76 legacy and 67 replacement session openings,
+including the fixture driver's session.
+
+Both paths rotated isolated tagged, targetless and differently tagged matches
+without changing their object paths. With coexisting entries, rotation
+updated `session/2` and deletion removed it, leaving the original `login/4`
+entry readable by fallback. With only the targetless `session/3` entry
+present, lookup reported absence and deletion left it intact. A fresh write
+created `login/5` with the expected service, username, `target=default` and
+`application=rust-keyring`. Duplicates in either search scope retained
+both identities and values after rejected reads, writes and deletes.
+Removing the default collection produced a storage access error.
+
+The legacy and replacement credential modules were type-checked for macOS,
+iOS, FreeBSD and the Windows fallback. Source review confirmed the macOS User
+(login) Keychain and iOS generic-password API, the same Secret Service
+selection on FreeBSD and OpenBSD, and nonpersistent entries on fallback
+targets. OpenBSD was checked by source and target dependency resolution.
+Linux was the only native provider run.
