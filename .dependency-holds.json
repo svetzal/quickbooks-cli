@@ -4,7 +4,7 @@
     {
       "package": "keyring",
       "max": "3.6.3",
-      "reason": "Stacey approved deferral on 2026-10-22: keyring 4.2.0 introduces RUSTSEC-2026-0370/0371/0372 through its Linux Secret Service dependencies. Keep audit gates unchanged. Recheck upstream before expiry; if still blocked, assess explicit platform stores while preserving platform secret-storage policy. Foundry obligation wi_469055135149845189eea103.",
+      "reason": "Rechecked on 2026-11-30 after Stacey's approved deferral. Keyring 4.2.0 still fails cargo audit --deny warnings through secret-service 5.2.0 and zbus 5.19.0 (RUSTSEC-2026-0370/0371/0372). Explicit apple-native-keyring-store 1.0.3 and dbus-secret-service-keyring-store 1.1.0 resolve cleanly, but the D-Bus store requires a DH session and omits keyring 3's fallback lookup for targetless entries in the default collection. The Linux dbus-secret-service transport can advance to 4.2.0 under keyring 3.6.3 with the current session mode and entry lookup. Owner decision for the full migration: confirm whether all supported Linux providers offer DH and existing entries can be assumed to carry target=default, or retain keyring 3 pending a compatible store. The hold remains expired. Foundry obligation wi_469055135149845189eea103.",
       "expires": "2026-11-21"
     }
   ]
