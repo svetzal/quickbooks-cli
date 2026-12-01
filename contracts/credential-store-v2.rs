@@ -1,17 +1,8 @@
 // Executable contract shared by the CLI's in-process tests and the provider lab.
 use std::collections::HashMap;
 
-pub const SERVICE: &str = "mojility-qbo-cli";
-pub const ACCOUNT: &str = "realm-id";
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Record {
-    pub id: String,
-    pub collection: &'static str,
-    pub value: String,
-    pub label: String,
-    pub attributes: HashMap<String, String>,
-}
+use super::fixture::{ACCOUNT, SERVICE};
+pub use super::fixture::{MetadataRead, Record};
 
 pub type Candidate = (String, HashMap<String, String>);
 
@@ -97,12 +88,6 @@ pub fn fresh_write_ignores_other_targetless(fixture: &impl Fixture) {
     assert_eq!(get_realm_id().unwrap(), None);
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum MetadataRead {
-    Attributes,
-    Label,
-}
-
 pub trait MetadataFaults: Fixture {
     fn inject_failure(&self, read: MetadataRead);
     fn assert_storage_error(&self, error: &anyhow::Error, read: MetadataRead);
@@ -110,6 +95,7 @@ pub trait MetadataFaults: Fixture {
 
 pub fn duplicate_matches(fixture: &impl Fixture, tagged: bool) {
     check_duplicate_matches(fixture, tagged, |operation, records| {
+        assert_records(fixture, &records);
         let error = operation().unwrap_err();
         let mut candidates = fixture.candidates(&error);
         candidates.sort_by(|left, right| left.0.cmp(&right.0));
@@ -124,6 +110,7 @@ pub fn duplicate_matches(fixture: &impl Fixture, tagged: bool) {
 pub fn duplicate_metadata_failures(fixture: &impl MetadataFaults, tagged: bool) {
     check_duplicate_matches(fixture, tagged, |operation, records| {
         for read in [MetadataRead::Attributes, MetadataRead::Label] {
+            assert_records(fixture, &records);
             fixture.inject_failure(read);
             let error = operation().unwrap_err();
             fixture.assert_storage_error(&error, read);
@@ -148,8 +135,6 @@ fn check_duplicate_matches(
         target.or(Some("different")),
         "second fixture",
     );
-    assert_records(fixture, &[&first, &second]);
-
     let operations: [CredentialOperation; 3] = [
         || get_realm_id().map(drop),
         || set_realm_id("must not be stored"),

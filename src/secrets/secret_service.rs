@@ -8,9 +8,16 @@ use keyring_core::Error;
 use dbus_secret_service::{EncryptionType, Item, SecretService as Session};
 
 #[cfg(test)]
+#[path = "../../contracts/credential-store-fixture.rs"]
+mod fixture;
+#[cfg(test)]
+mod provider;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
-use tests::{EncryptionType, Item, Session};
+use dbus_secret_service::SearchItemsResult;
+#[cfg(test)]
+use provider::{EncryptionType, Item, Session};
 
 use super::SERVICE;
 

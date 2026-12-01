@@ -1,8 +1,15 @@
 // Built only in the disposable source copy prepared by credential-store-lab.sh.
 #![allow(dead_code)]
 
+#[cfg(not(target_os = "linux"))]
+compile_error!("the credential lab requires the Linux Secret Service backend");
+
 #[path = "../contracts/credential-store-v2.rs"]
 mod contract;
+#[cfg(feature = "legacy-keyring")]
+mod credential_store_legacy_errors;
+#[path = "../contracts/credential-store-fixture.rs"]
+mod fixture;
 mod secrets;
 
 use std::{
@@ -13,13 +20,14 @@ use std::{
     time::Duration,
 };
 
-use contract::{ACCOUNT, Candidate, Fixture, Record, SERVICE};
+use contract::{Candidate, Fixture, Record};
 use dbus::{
     Path,
     arg::{RefArg, Variant},
     blocking::{Connection, Proxy},
 };
 use dbus_secret_service::{Collection, EncryptionType, Item, SecretService};
+use fixture::{ACCOUNT, SERVICE};
 
 const LAB_KEYRING_PASSWORD: &[u8] = b"synthetic-lab-unlock";
 const SECRET_SERVICE: &str = "org.freedesktop.Secret.Service";
@@ -189,18 +197,7 @@ impl Fixture for Provider {
 
     #[cfg(feature = "legacy-keyring")]
     fn candidates(&self, error: &anyhow::Error) -> Vec<Candidate> {
-        use keyring::{Error, secret_service::SsCredential};
-
-        let Some(Error::Ambiguous(candidates)) = error.downcast_ref() else {
-            panic!("expected candidate metadata, got {error}");
-        };
-        candidates
-            .iter()
-            .map(|candidate| {
-                let candidate = candidate.as_any().downcast_ref::<SsCredential>().unwrap();
-                (candidate.label.clone(), candidate.attributes.clone())
-            })
-            .collect()
+        credential_store_legacy_errors::candidates(error)
     }
 
     #[cfg(not(feature = "legacy-keyring"))]

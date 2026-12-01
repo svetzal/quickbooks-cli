@@ -16,6 +16,11 @@
       "required": true
     },
     {
+      "name": "credential-legacy-replay",
+      "command": "tools/credential-store-replay.sh",
+      "required": true
+    },
+    {
       "name": "broker-test",
       "command": "uv run --locked --project infra/qbo-auth-broker python -m unittest discover -s infra/qbo-auth-broker/tests -v",
       "required": true

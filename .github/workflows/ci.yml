@@ -7,6 +7,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
@@ -23,7 +25,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - run: cargo install cargo-audit --locked
       - run: uv sync --locked --project infra/qbo-auth-broker
-      - name: Run every repository gate (broker verifiers and sales consumer tests)
+      - name: Run every repository gate
         run: |
           python3 - <<'PY'
           import json, subprocess
@@ -34,7 +36,7 @@ jobs:
       - run: cargo doc --locked --no-deps
       - name: Identify executable contract and tested revision
         run: |
-          sha256sum contracts/broker-v2.json contracts/qbo-sales-v1.json contracts/credential-store-v2.rs
+          sha256sum contracts/broker-v2.json contracts/qbo-sales-v1.json contracts/credential-store-{v2,fixture}.rs
           git rev-parse HEAD
       - name: Check runtime package
         run: |
