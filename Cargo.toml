@@ -23,7 +23,7 @@ uuid = { version = "1.18", features = ["v4"] }
 apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
-security-framework = "2.11"
+security-framework = "3.7"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
 dbus-secret-service = { version = "4.2", default-features = false }
