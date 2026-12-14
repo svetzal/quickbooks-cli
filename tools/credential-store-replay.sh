@@ -3,7 +3,7 @@ set -euo pipefail
 
 # The legacy CLI and lockfile are retained in the repository's history.
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
-legacy=d94bd5dc1193ce9f2448007aaf464eb095fdfc50
+legacy=8907ff24e2fac48d6c1e588a27c6c32244df2dd6
 replay=$(mktemp -d)
 trap 'find "$replay" -depth -delete' EXIT
 mkdir "$replay/source"

@@ -108,7 +108,7 @@ captures only `OpenSession` calls. The fixture temporarily unlocks the
 collection to inspect records and restores the lock before the next CLI call.
 
 ```sh
-rustup run 1.99.1 tools/credential-store-lab.sh d94bd5dc1193ce9f2448007aaf464eb095fdfc50
+rustup run 1.99.1 tools/credential-store-lab.sh 8907ff24e2fac48d6c1e588a27c6c32244df2dd6
 rustup run 1.99.1 tools/credential-store-lab.sh working-tree
 ```
 
