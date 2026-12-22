@@ -71,8 +71,21 @@ exits with an error status.
 ## Check that it is the right company
 
 The person at Intuit's page chooses the company, so a wrong choice is possible.
-After either path the CLI reads the company's legal name, country, environment
-and access and prints them. Check them.
+After either path the CLI reads the company's details, which also proves that the
+connection works.
+
+For a sandbox company it prints the legal name, company name, country, environment
+and access. Check them.
+
+For a production company it prints the environment and access only, because AI
+agents run this CLI and read its output. A person must confirm the company. Write
+its details to a file, and have that person read the file:
+
+```sh
+qbo records show company-info --output ~/acme-company.txt --company acme
+```
+
+If it is the wrong company, run `qbo company disconnect acme --apply`.
 
 The CLI refuses two mistakes, and the connection that worked before stays as it
 was:
@@ -94,7 +107,9 @@ qbo company disconnect acme
 qbo company remove acme
 ```
 
-`list` uses no network. `show` also reads the company's details from QuickBooks.
+`list` uses no network. `show` also reads the company's details from QuickBooks, so
+it tests the connection. For a production company it says that QuickBooks answered,
+and leaves out the details and the company ID.
 
 `disconnect` asks Intuit to revoke access, then removes the tokens, grants and
 settings from this machine. If the revocation is not confirmed, everything stays

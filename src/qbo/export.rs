@@ -1,36 +1,20 @@
 //! Copies a company's records to private local files and checks that each kind
 //! arrived whole, by comparing with QuickBooks' own count.
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 
 use super::{
     api::{QuickBooksError, Reader},
+    contents::Folder,
     records::{self, Filter, Group, RecordKind},
 };
-use crate::{
-    clock::{Clock, iso_time},
-    company::Alias,
-    console::Console,
-    session::Session,
-};
+use crate::{app::App, clock::iso_time, company::Alias, session::Session};
 
 /// Records about people, exported only when they are asked for by name.
 const PERSONAL: [RecordKind; 2] = [RecordKind::Employee, RecordKind::TimeActivity];
 const MANIFEST: &str = "manifest.json";
-
-/// Where an export goes.
-pub trait Folder {
-    /// Makes the folder ready, and fails when it already holds something.
-    fn prepare(&self) -> Result<()>;
-    /// Adds to a file, creating it first when needed.
-    fn append(&self, name: &str, data: &[u8]) -> Result<()>;
-}
 
 pub struct Request<'a> {
     /// Kinds asked for by name. Empty means the default selection.
@@ -69,22 +53,22 @@ impl Copied {
 }
 
 /// Exports for one session. The returned text says what was written and left out.
+/// It, the notices and the errors hold counts, kinds and fault codes only.
 pub async fn export(
+    app: &App<'_>,
     session: &Session<'_>,
-    clock: &dyn Clock,
-    console: &dyn Console,
-    folder: &dyn Folder,
+    directory: &Path,
     request: &Request<'_>,
 ) -> Result<String> {
     let reader = session.reader();
     request.dates.check_dates()?;
     let kinds = selection(request.only);
-    let started = clock.now();
-    folder.prepare()?;
+    let started = app.clock.now();
+    let folder = Folder::prepare(app.files, reader.environment(), directory)?;
     let mut results = Vec::new();
     for kind in &kinds {
-        let (copied, stop) = copy(&reader, folder, *kind, &request.dates).await?;
-        console.notice(&if copied.is_whole() {
+        let (copied, stop) = copy(&reader, &folder, *kind, &request.dates).await?;
+        app.console.notice(&if copied.is_whole() {
             format!("  {}: {}", kind.name(), copied.written)
         } else {
             format!("  {}", copied.problem())
@@ -171,7 +155,7 @@ fn filter(kind: RecordKind, dates: &Filter) -> Filter {
 /// this kind alone, and any other failure would meet the next kind as well.
 async fn copy(
     reader: &Reader<'_>,
-    folder: &dyn Folder,
+    folder: &Folder<'_>,
     kind: RecordKind,
     dates: &Filter,
 ) -> Result<(Copied, bool)> {
@@ -188,16 +172,11 @@ async fn copy(
     let mut written = 0;
     let mut disk = Ok(());
     let read = records::pages(reader, kind, &filter, usize::MAX, &mut |page| {
-        let mut lines = Vec::new();
-        for record in &page {
-            serde_json::to_writer(&mut lines, record)?;
-            lines.push(b'\n');
-        }
-        if let Err(error) = folder.append(&file, &lines) {
+        if let Err(error) = folder.append_records(&file, &page) {
             disk = Err(error);
             bail!("the file could not be written");
         }
-        written += page.len();
+        written += page.count(Vec::len);
         Ok(())
     })
     .await;
@@ -273,53 +252,6 @@ fn names(kinds: &[RecordKind]) -> String {
         .join(", ")
 }
 
-/// A directory that only this user can open.
-pub struct Directory<'a>(pub &'a Path);
-
-impl Directory<'_> {
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Folder for Directory<'_> {
-    fn prepare(&self) -> Result<()> {
-        let shown = self.0.display();
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .create(self.0)
-            .with_context(|| format!("could not create {shown}"))?;
-        let mut entries =
-            fs::read_dir(self.0).with_context(|| format!("could not read {shown}"))?;
-        ensure!(
-            entries.next().is_none(),
-            "{shown} is not empty. Choose a new or empty folder"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(self.0, fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("could not make {shown} private"))?;
-        }
-        Ok(())
-    }
-
-    fn append(&self, name: &str, data: &[u8]) -> Result<()> {
-        let path = self.path(name);
-        let mut options = fs::OpenOptions::new();
-        options.append(true).create(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options
-            .open(&path)
-            .and_then(|mut file| file.write_all(data))
-            .with_context(|| format!("could not write {}", path.display()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,35 +263,10 @@ mod tests {
         },
         http::{Reply, tests::reply},
     };
-    use std::{cell::RefCell, collections::BTreeMap};
+    use std::path::PathBuf;
 
-    #[derive(Default)]
-    struct FakeFolder {
-        files: RefCell<BTreeMap<String, Vec<u8>>>,
-        occupied: bool,
-    }
-
-    impl Folder for FakeFolder {
-        fn prepare(&self) -> Result<()> {
-            ensure!(!self.occupied, "not empty");
-            Ok(())
-        }
-
-        fn append(&self, name: &str, data: &[u8]) -> Result<()> {
-            let mut files = self.files.borrow_mut();
-            files.entry(name.into()).or_default().extend(data);
-            Ok(())
-        }
-    }
-
-    impl FakeFolder {
-        fn text(&self, name: &str) -> String {
-            String::from_utf8(self.files.borrow()[name].clone()).unwrap()
-        }
-
-        fn manifest(&self) -> Value {
-            serde_json::from_str(&self.text(MANIFEST)).unwrap()
-        }
+    fn manifest(machine: &Machine) -> Value {
+        serde_json::from_str(&machine.files.text("books/manifest.json")).unwrap()
     }
 
     fn found(entity: &str, ids: &[&str]) -> Reply {
@@ -371,17 +278,12 @@ mod tests {
         reply(200, &json!({"QueryResponse": {"totalCount": count}}))
     }
 
-    async fn run(
-        machine: &Machine,
-        folder: &FakeFolder,
-        only: &[RecordKind],
-        dates: Filter,
-    ) -> Result<String> {
+    async fn run(machine: &Machine, only: &[RecordKind], dates: Filter) -> Result<String> {
         let app = machine.app();
         let connection = app.connection(&alias("acme")).unwrap().unwrap();
         let session = Session::new(&app, alias("acme"), Named::Flag, connection);
         let request = Request { only, dates };
-        export(&session, app.clock, app.console, folder, &request).await
+        export(&app, &session, Path::new("books"), &request).await
     }
 
     fn machine(replies: impl IntoIterator<Item = Reply>) -> Machine {
@@ -398,20 +300,19 @@ mod tests {
             found("Invoice", &[]),
             counted(0),
         ]);
-        let folder = FakeFolder::default();
         let dates = Filter {
             since: Some("2026-01-01".parse().unwrap()),
             ..Filter::default()
         };
         let only = [RecordKind::Invoice, RecordKind::Customer];
-        let output = run(&machine, &folder, &only, dates).await.unwrap();
+        let output = run(&machine, &only, dates).await.unwrap();
         assert!(output.contains("2 records of 2 kinds"), "{output}");
         assert_eq!(
-            folder.text("customer.jsonl"),
+            machine.files.text("books/customer.jsonl"),
             "{\"Id\":\"1\"}\n{\"Id\":\"2\"}\n"
         );
-        assert_eq!(folder.text("invoice.jsonl"), "");
-        let manifest = folder.manifest();
+        assert_eq!(machine.files.text("books/invoice.jsonl"), "");
+        let manifest = manifest(&machine);
         assert_eq!(manifest["company"], "acme");
         assert_eq!(manifest["environment"], "sandbox");
         assert_eq!(manifest["started_at"], "1970-01-01T00:16:40Z");
@@ -438,9 +339,8 @@ mod tests {
             found("Vendor", &["1"]),
             counted(1),
         ]);
-        let folder = FakeFolder::default();
         let only = [RecordKind::Bill, RecordKind::Vendor];
-        let error = run(&machine, &folder, &only, Filter::default())
+        let error = run(&machine, &only, Filter::default())
             .await
             .unwrap_err()
             .to_string();
@@ -449,7 +349,7 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("vendor:"), "{error}");
-        let manifest = folder.manifest();
+        let manifest = manifest(&machine);
         assert_eq!(manifest["complete"], false);
         assert_eq!(manifest["kinds"]["vendor"]["written"], 1);
     }
@@ -458,27 +358,25 @@ mod tests {
     async fn a_refused_kind_is_reported_and_the_rest_continues() {
         let refusal = json!({"Fault": {"Error": [{"Message": "Not available", "code": "5020"}]}});
         let machine = machine([reply(400, &refusal), found("Term", &["1"]), counted(1)]);
-        let folder = FakeFolder::default();
         let only = [RecordKind::Class, RecordKind::Term];
-        let error = run(&machine, &folder, &only, Filter::default())
+        let error = run(&machine, &only, Filter::default())
             .await
             .unwrap_err()
             .to_string();
         assert!(error.contains("5020 Not available"), "{error}");
-        assert_eq!(folder.manifest()["kinds"]["term"]["written"], 1);
+        assert_eq!(manifest(&machine)["kinds"]["term"]["written"], 1);
     }
 
     #[tokio::test]
     async fn lost_access_stops_the_export_and_names_what_was_not_read() {
         let machine = machine([reply(403, &json!({}))]);
-        let folder = FakeFolder::default();
         let only = [RecordKind::Class, RecordKind::Term, RecordKind::Vendor];
-        let error = run(&machine, &folder, &only, Filter::default())
+        let error = run(&machine, &only, Filter::default())
             .await
             .unwrap_err()
             .to_string();
         assert!(error.contains("not read: term, vendor"), "{error}");
-        assert_eq!(folder.manifest()["not_read"], json!(["term", "vendor"]));
+        assert_eq!(manifest(&machine)["not_read"], json!(["term", "vendor"]));
     }
 
     #[tokio::test]
@@ -496,54 +394,27 @@ mod tests {
             vec![read, counted(1)]
         });
         let machine = machine(replies);
-        let folder = FakeFolder::default();
-        let output = run(&machine, &folder, &[], Filter::default())
-            .await
-            .unwrap();
+        let output = run(&machine, &[], Filter::default()).await.unwrap();
         assert!(
             output.contains("Left out: employee, time-activity"),
             "{output}"
         );
-        let manifest = folder.manifest();
+        let manifest = manifest(&machine);
         assert_eq!(
             manifest["not_requested"],
             json!(["employee", "time-activity"])
         );
-        assert!(!folder.files.borrow().contains_key("employee.jsonl"));
+        let employees = PathBuf::from("/work/books/employee.jsonl");
+        assert!(!machine.files.files.borrow().contains_key(&employees));
     }
 
     #[tokio::test]
     async fn a_folder_with_something_in_it_is_refused_before_any_request() {
         let machine = machine([]);
-        let folder = FakeFolder {
-            occupied: true,
-            ..FakeFolder::default()
-        };
-        assert!(
-            run(&machine, &folder, &[], Filter::default())
-                .await
-                .is_err()
-        );
+        let taken = PathBuf::from("/work/books/notes.txt");
+        machine.files.files.borrow_mut().insert(taken, Vec::new());
+        assert!(run(&machine, &[], Filter::default()).await.is_err());
         assert!(machine.accounting.sent().is_empty());
-        assert!(folder.files.borrow().is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[ignore = "integration: writes files in a temporary directory"]
-    fn the_directory_and_its_files_are_private() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("qbo-export-{}", uuid::Uuid::new_v4()));
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        fs::create_dir(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        let directory = Directory(&root);
-        directory.prepare().unwrap();
-        directory.append("a.jsonl", b"1\n").unwrap();
-        directory.append("a.jsonl", b"2\n").unwrap();
-        assert_eq!(fs::read(root.join("a.jsonl")).unwrap(), b"1\n2\n");
-        assert_eq!((mode(&root), mode(&root.join("a.jsonl"))), (0o700, 0o600));
-        assert!(directory.prepare().is_err());
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(machine.files.files.borrow().len(), 1);
     }
 }

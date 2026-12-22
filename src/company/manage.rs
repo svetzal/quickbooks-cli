@@ -2,12 +2,20 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use super::{Alias, connect::company_info, connect::text, select::Named};
+use super::{
+    Alias,
+    connect::{ask_a_person, details_command, text},
+    select::Named,
+};
 use crate::{
     app::App,
     clock::{display_time, iso_time},
     config::{CompanyRecord, QboEnvironment},
-    qbo::permit::{Grant, Grants, describe},
+    qbo::{
+        contents::Contents,
+        permit::{Grant, Grants, describe},
+        records::company_info,
+    },
     session::Session,
     table::Table,
 };
@@ -107,16 +115,18 @@ pub async fn show(app: &App<'_>, alias: Alias, as_json: bool) -> Result<String> 
         let connection = app.connected(&alias, &record)?;
         let realm = connection.realm_id.clone();
         let session = Session::new(app, alias.clone(), Named::Flag, connection);
-        Some((realm, company_info(&session.reader()).await?))
+        let details = company_info(&session.reader()).await?;
+        Some(details.map(|info| (realm, info)))
     } else {
         None
     };
     if as_json {
         let mut value = summary.json();
-        value["company"] = live.map_or(
-            Value::Null,
-            |(realm, info)| json!({"realm_id": realm, "info": info}),
-        );
+        value["company"] = match live.map(Contents::if_sandbox) {
+            None => Value::Null,
+            Some(Some((realm, info))) => json!({"realm_id": realm, "info": info}),
+            Some(None) => json!({"answered": true, "confirm_with": details_command(&alias)}),
+        };
         return Ok(serde_json::to_string_pretty(&value)?);
     }
     let mut lines = vec![
@@ -125,20 +135,23 @@ pub async fn show(app: &App<'_>, alias: Alias, as_json: bool) -> Result<String> 
         ("Access", summary.access()),
         ("Status", summary.status_text()),
     ];
-    if let Some((realm, info)) = &live {
-        lines.extend([
-            ("Legal name", text(info, "LegalName")),
-            ("Company name", text(info, "CompanyName")),
-            ("Country", text(info, "Country")),
-            ("Fiscal year starts", text(info, "FiscalYearStartMonth")),
-            ("Company ID", realm.clone()),
-        ]);
+    let mut note = String::new();
+    match live.map(Contents::if_sandbox) {
+        None => {}
+        Some(Some((realm, info))) => lines.extend([
+            ("Legal name", text(&info, "LegalName")),
+            ("Company name", text(&info, "CompanyName")),
+            ("Country", text(&info, "Country")),
+            ("Fiscal year starts", text(&info, "FiscalYearStartMonth")),
+            ("Company ID", realm),
+        ]),
+        Some(None) => note = format!("\n\n{}", ask_a_person(&alias)),
     }
-    Ok(lines
+    let lines: Vec<_> = lines
         .iter()
         .map(|(label, value)| format!("{:<20}{value}", format!("{label}:")))
-        .collect::<Vec<_>>()
-        .join("\n"))
+        .collect();
+    Ok(lines.join("\n") + &note)
 }
 
 pub async fn disconnect(app: &App<'_>, alias: Alias, apply: bool) -> Result<String> {
@@ -363,7 +376,7 @@ fn known_connected(app: &App<'_>, alias: &Alias) -> Result<CompanyRecord> {
 mod tests {
     use super::*;
     use crate::{
-        app::tests::Machine,
+        app::tests::{Machine, PRODUCTION_REALM},
         company::{
             Connection, Invitation,
             tests::{alias, connection},
@@ -470,6 +483,30 @@ mod tests {
         let pending: Value = serde_json::from_str(&pending).unwrap();
         assert_eq!(pending["company"], Value::Null);
         assert_eq!(machine.accounting.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn show_tests_a_production_connection_without_showing_whose_it_is() {
+        for as_json in [false, true] {
+            let machine = Machine::with_production_company();
+            let details = json!({"LegalName": "Acme Holdings Ltd.", "Country": "Canada"});
+            machine
+                .accounting
+                .push([reply(200, &json!({"CompanyInfo": details}))]);
+            let output = show(&machine.app(), alias("acme"), as_json).await.unwrap();
+            let command = "qbo records show company-info --output FILE --company acme";
+            assert!(output.contains(command), "{output}");
+            for private in ["Acme", "Canada", PRODUCTION_REALM] {
+                assert!(!output.contains(private), "{output}");
+            }
+            if as_json {
+                let value: Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(value["company"]["answered"], true);
+            } else {
+                assert!(output.contains("the connection works"), "{output}");
+            }
+            assert_eq!(machine.accounting.sent().len(), 1);
+        }
     }
 
     #[tokio::test]

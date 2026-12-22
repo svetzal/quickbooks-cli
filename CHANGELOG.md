@@ -32,12 +32,17 @@ version before you install this one.
 - Add `qbo report list` and `run` for sixteen QuickBooks reports.
 - Add `qbo export`, which writes JSONL files and a manifest and compares every
   count with QuickBooks.
+- Never print the records of a production company. `records list`, `records show`,
+  `report run` and `query` need `--output FILE` for one, which writes a new private
+  file. `company connect` and `company show` leave out its name, details and ID.
+- Refuse a file or export folder in a Git working tree for a production company.
 - Show QuickBooks' fault code and message, and its `intuit_tid`, in errors.
 - Allow 120 seconds and 64 MiB for QuickBooks data. The broker's limits stay at 15
   seconds and 1 MiB.
 
 ### Estimates and invoices
 
+- Refuse a production company in every `qbo document` command, planning included.
 - Plan, create and send Canadian service estimates and invoices in sandbox
   companies. A proposal is saved under the digest of its content, and
   `qbo document execute DIGEST --apply` executes exactly that proposal.

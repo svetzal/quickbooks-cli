@@ -14,6 +14,7 @@ mod commands;
 mod company;
 mod config;
 mod console;
+mod files;
 mod http;
 mod locks;
 mod qbo;
@@ -51,6 +52,7 @@ async fn run(cli: cli::Cli) -> Result<()> {
             },
             clock: &clock::SystemClock,
             console: &console::Terminal,
+            files: &files::PrivateFiles,
             broker_http: &http::Http::for_broker()?,
             accounting_http: &http::Http::for_accounting()?,
         },

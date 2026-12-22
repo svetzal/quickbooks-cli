@@ -8,6 +8,10 @@ Every company starts read-only. The CLI can also create and send estimates and
 invoices, but only the kinds of write that the client agreed to and the owner
 granted for that company. In this release it writes to sandbox companies only.
 
+AI agents write and run code around this CLI. The records of a production company
+go to private local files only, where code processes them, and they are never
+shown to an AI model. Records of sandbox companies are test data and are printed.
+
 All companies connect through one Intuit app, Mojility Connect. The OAuth broker
 keeps the app's client secret in AWS Secrets Manager. It passes tokens to the
 CLI, which stores them in the platform secret store.

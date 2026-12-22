@@ -6,7 +6,8 @@ use clap::ValueEnum;
 use serde_json::Value;
 
 use super::{
-    api::{Reader, printable},
+    api::Reader,
+    contents::{self, Contents},
     date::Date,
 };
 use crate::table::Table;
@@ -319,10 +320,17 @@ pub async fn count(reader: &Reader<'_>, kind: RecordKind, filter: &Filter) -> Re
     reader
         .query(&statement)
         .await?
-        .get("totalCount")
-        .and_then(Value::as_u64)
-        .and_then(|count| usize::try_from(count).ok())
-        .context("QuickBooks sent no count")
+        .try_map(|response| {
+            response
+                .get("totalCount")
+                .and_then(whole_number)
+                .ok_or("QuickBooks sent no count")
+        })
+        .map(|total| total.count(|total| *total))
+}
+
+pub fn whole_number(value: &Value) -> Option<usize> {
+    usize::try_from(value.as_u64()?).ok()
 }
 
 /// Reads up to `limit` records and gives each page to `keep`. Records are
@@ -333,11 +341,11 @@ pub async fn pages(
     kind: RecordKind,
     filter: &Filter,
     limit: usize,
-    keep: &mut dyn FnMut(Vec<Value>) -> Result<()>,
+    keep: &mut dyn FnMut(Contents<Vec<Value>>) -> Result<()>,
 ) -> Result<()> {
     filter.check(kind)?;
     if kind.group() == Singleton {
-        return keep(vec![singleton(reader, kind).await?]);
+        return keep(singleton(reader, kind).await?.map(|record| vec![record]));
     }
     let entity = kind.entity();
     let condition = filter.condition();
@@ -345,38 +353,37 @@ pub async fn pages(
     while seen.len() < limit {
         let size = PAGE.min(limit - seen.len());
         let start = seen.len() + 1;
-        let mut response = reader
+        let page = reader
             .query(&format!(
                 "SELECT * FROM {entity}{condition} ORDERBY Id STARTPOSITION {start} MAXRESULTS {size}"
             ))
             .await
+            .and_then(|response| {
+                response.try_map(|mut response| {
+                    // QuickBooks leaves the list out when nothing matches.
+                    let records = match response.remove(entity) {
+                        None => Vec::new(),
+                        Some(Value::Array(records)) => records,
+                        Some(_) => return Err("QuickBooks sent no list of records"),
+                    };
+                    if records.len() > size {
+                        return Err("QuickBooks sent more records than were asked for");
+                    }
+                    for record in &records {
+                        let id = record["Id"].as_str().ok_or("a record has no ID")?;
+                        if !seen.insert(id.to_owned()) {
+                            return Err("QuickBooks sent the same record twice, so another one \
+                                        may be missing. The books may have changed while they \
+                                        were read; run this again");
+                        }
+                    }
+                    Ok(records)
+                })
+            })
             .with_context(|| format!("could not read {} records", kind.name()))?;
-        // QuickBooks leaves the list out when nothing matches.
-        let records = match response.remove(entity) {
-            None => Vec::new(),
-            Some(Value::Array(records)) => records,
-            Some(_) => bail!("QuickBooks sent no list of {} records", kind.name()),
-        };
-        let received = records.len();
-        ensure!(
-            received <= size,
-            "QuickBooks sent more {} records than were asked for",
-            kind.name()
-        );
-        for record in &records {
-            let id = record["Id"]
-                .as_str()
-                .with_context(|| format!("a {} record has no ID", kind.name()))?;
-            ensure!(
-                seen.insert(id.to_owned()),
-                "QuickBooks sent {} {} twice, so another record may be missing. The books may \
-                 have changed while they were read; run this again",
-                kind.name(),
-                printable(id)
-            );
-        }
+        let received = page.count(Vec::len);
         if received > 0 {
-            keep(records)?;
+            keep(page)?;
         }
         if received < size {
             break;
@@ -391,19 +398,26 @@ pub async fn list(
     kind: RecordKind,
     filter: &Filter,
     limit: usize,
-) -> Result<(Vec<Value>, bool)> {
-    let mut records = Vec::new();
+) -> Result<(Contents<Vec<Value>>, bool)> {
+    let mut records = Contents::new(reader.environment(), Vec::new());
     pages(reader, kind, filter, limit.saturating_add(1), &mut |page| {
         records.extend(page);
         Ok(())
     })
     .await?;
-    let more = records.len() > limit;
-    records.truncate(limit);
+    let more = records.count(Vec::len) > limit;
+    let records = records.map(|mut records| {
+        records.truncate(limit);
+        records
+    });
     Ok((records, more))
 }
 
-pub async fn show(reader: &Reader<'_>, kind: RecordKind, id: Option<&str>) -> Result<Value> {
+pub async fn show(
+    reader: &Reader<'_>,
+    kind: RecordKind,
+    id: Option<&str>,
+) -> Result<Contents<Value>> {
     let id = match (kind.group(), id) {
         (Singleton, None) => return singleton(reader, kind).await,
         (Singleton, Some(_)) => bail!(
@@ -424,31 +438,44 @@ pub async fn show(reader: &Reader<'_>, kind: RecordKind, id: Option<&str>) -> Re
         "a QuickBooks ID has only letters, digits and hyphens"
     );
     let entity = kind.entity();
-    let mut body = reader
+    reader
         .get(&format!("{}/{id}", entity.to_lowercase()), &[])
         .await
-        .with_context(|| format!("could not read {} {id}", kind.name()))?;
-    match body[entity].take() {
-        record @ Value::Object(_) => Ok(record),
-        _ => bail!("QuickBooks sent no {} record", kind.name()),
-    }
+        .and_then(|answer| one(answer, entity))
+        .with_context(|| format!("could not read {} {id}", kind.name()))
 }
 
-async fn singleton(reader: &Reader<'_>, kind: RecordKind) -> Result<Value> {
+/// The one record in the answer to a request for it.
+fn one(answer: Contents<Value>, entity: &str) -> Result<Contents<Value>> {
+    answer.try_map(|answer| {
+        contents::object(answer, entity)
+            .map(Value::Object)
+            .ok_or("QuickBooks sent an answer without the record")
+    })
+}
+
+pub async fn company_info(reader: &Reader<'_>) -> Result<Contents<Value>> {
+    let answer = reader
+        .get(&format!("companyinfo/{}", reader.realm()), &[])
+        .await?;
+    one(answer, RecordKind::CompanyInfo.entity())
+}
+
+async fn singleton(reader: &Reader<'_>, kind: RecordKind) -> Result<Contents<Value>> {
     let entity = kind.entity();
     if kind == RecordKind::CompanyInfo {
-        return crate::company::connect::company_info(reader).await;
+        return company_info(reader).await;
     }
-    match reader
+    reader
         .query(&format!("SELECT * FROM {entity}"))
         .await?
-        .remove(entity)
-    {
-        Some(Value::Array(mut records)) if records.len() == 1 => {
-            Ok(records.pop().expect("one record, matched above"))
-        }
-        _ => bail!("expected exactly one {} record", kind.name()),
-    }
+        .try_map(|mut response| match response.remove(entity) {
+            Some(Value::Array(mut records)) if records.len() == 1 => {
+                Ok(records.pop().expect("one record, matched above"))
+            }
+            _ => Err("QuickBooks did not send exactly one record"),
+        })
+        .with_context(|| format!("could not read {}", kind.name()))
 }
 
 /// Accepts one SELECT and nothing after it. The request is a GET whatever the
@@ -651,13 +678,9 @@ mod tests {
         limit: usize,
     ) -> Result<(Vec<Value>, bool)> {
         let (clock, tokens) = (FakeClock::at(0), FakeTokens::new(&["token"]));
-        list(
-            &Reader::new(endpoint(fake, &clock, &tokens)),
-            kind,
-            filter,
-            limit,
-        )
-        .await
+        let reader = Reader::new(endpoint(fake, &clock, &tokens));
+        let (records, more) = list(&reader, kind, filter, limit).await?;
+        Ok((records.if_sandbox().unwrap(), more))
     }
 
     fn dates(since: &str, until: &str) -> Filter {
@@ -703,7 +726,9 @@ mod tests {
         let error = listed(&fake, RecordKind::Bill, &Filter::default(), usize::MAX)
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("bill 999 twice"), "{error}");
+        let error = format!("{error:#}");
+        assert!(error.contains("bill") && error.contains("twice"), "{error}");
+        assert!(!error.contains("999"), "an ID is record contents: {error}");
     }
 
     #[tokio::test]

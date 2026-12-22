@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::{
     api::{Reader, printable},
+    contents::Contents,
     date::Date,
 };
 use crate::table::Table;
@@ -155,19 +156,27 @@ pub fn list() -> String {
     table.to_string()
 }
 
-pub async fn run(reader: &Reader<'_>, report: Report, options: &Options) -> Result<Value> {
+pub async fn run(
+    reader: &Reader<'_>,
+    report: Report,
+    options: &Options,
+) -> Result<Contents<Value>> {
     let parameters = parameters(report, options)?;
     let parameters: Vec<_> = parameters.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let facts = report.facts();
-    let body = reader
+    reader
         .get(&format!("reports/{}", facts.endpoint), &parameters)
         .await
-        .with_context(|| format!("could not run {}", report.name()))?;
-    ensure!(
-        body["Header"].is_object() && body["Columns"].is_object(),
-        "QuickBooks sent an answer that is not a report"
-    );
-    Ok(body)
+        .and_then(|answer| {
+            answer.try_map(|body| {
+                if body["Header"].is_object() && body["Columns"].is_object() {
+                    Ok(body)
+                } else {
+                    Err("QuickBooks sent an answer that is not a report")
+                }
+            })
+        })
+        .with_context(|| format!("could not run {}", report.name()))
 }
 
 fn parameters(report: Report, options: &Options) -> Result<Vec<(&'static str, String)>> {

@@ -2,9 +2,12 @@
 
 This release prepares Canadian service estimates and invoices, creates them, and
 sends them. Creating and sending are separate steps, and each needs an exact
-proposal that the operator has read. It writes to sandbox companies only. It does
-not create customers, items or payments, and creating a document never sends an
-email.
+proposal that the operator has read. It does not create customers, items or
+payments, and creating a document never sends an email.
+
+Every `qbo document` command works with sandbox companies only. A proposal shows
+customers, amounts and addresses, and production records are never printed. The CLI
+refuses a production company, or a saved proposal for one, before any request.
 
 ## Before you start
 
@@ -15,7 +18,7 @@ qbo company allow acme-sandbox create-estimate --apply
 ```
 
 See [Allow writes](connect.md#allow-writes). Planning only reads, so it needs no
-grant and works on production companies too.
+grant.
 
 Find the QuickBooks IDs of the records to use:
 

@@ -15,6 +15,12 @@ one company and one kind of document. Anyone who takes a token out of the secret
 store could bypass that, so protect this machine as you would protect write
 access. This release writes to sandbox companies only.
 
+## Production records are never printed
+
+AI agents run this CLI and read what it prints. The records of a production
+company therefore go to private files on this machine and never to the terminal.
+Records of sandbox companies are test data and are printed.
+
 ## Install and use
 
 ```sh
@@ -31,6 +37,13 @@ machine. To connect a client's company, send the client a link:
 ```sh
 qbo company invite acme --environment production
 qbo company connect acme
+```
+
+That company's records go to files outside any Git repository:
+
+```sh
+qbo records list invoice --since 2026-01-01 --output ~/acme-invoices.txt --company acme
+qbo export ~/acme-2026-q1 --since 2026-01-01 --until 2026-03-31 --company acme
 ```
 
 With more than one company connected, name the one you mean with `--company NAME`

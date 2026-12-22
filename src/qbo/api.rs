@@ -1,4 +1,5 @@
-//! The QuickBooks accounting API. [`Reader`] has no way to send anything but GET.
+//! The QuickBooks accounting API. [`Reader`] has no way to send anything but GET,
+//! and returns what it reads as [`Contents`], which decides who may see it.
 //! [`Writer`] sends the one POST that a [`WritePermit`] describes, and a permit
 //! exists only after every local check on that write has passed.
 use std::fmt;
@@ -10,7 +11,10 @@ use reqwest::{
 };
 use serde_json::{Map, Value};
 
-use super::permit::WritePermit;
+use super::{
+    contents::{self, Contents},
+    permit::WritePermit,
+};
 use crate::{
     clock::Clock,
     config::QboEnvironment,
@@ -101,7 +105,7 @@ impl<'a> Reader<'a> {
         self.0.realm
     }
 
-    pub async fn get(&self, path: &str, parameters: &[(&str, &str)]) -> Result<Value> {
+    pub async fn get(&self, path: &str, parameters: &[(&str, &str)]) -> Result<Contents<Value>> {
         let mut token = self.0.tokens.access_token(None).await?;
         let mut reply = self.attempt(path, parameters, &token).await?;
         if reply.status == 401 {
@@ -120,15 +124,18 @@ impl<'a> Reader<'a> {
         if !reply.status.is_success() || body.as_ref().is_some_and(|b| fault(b).is_some()) {
             return Err(QuickBooksError::new(&reply, body.as_ref(), &token, next).into());
         }
-        body.context("QuickBooks sent an answer that is not JSON")
+        let body = body.context("QuickBooks sent an answer that is not JSON")?;
+        Ok(Contents::new(self.environment(), body))
     }
 
     /// Runs one SELECT and returns the `QueryResponse` object.
-    pub async fn query(&self, statement: &str) -> Result<Map<String, Value>> {
-        match self.get("query", &[("query", statement)]).await?["QueryResponse"].take() {
-            Value::Object(response) => Ok(response),
-            _ => anyhow::bail!("QuickBooks sent a query answer without results"),
-        }
+    pub async fn query(&self, statement: &str) -> Result<Contents<Map<String, Value>>> {
+        self.get("query", &[("query", statement)])
+            .await?
+            .try_map(|answer| {
+                contents::object(answer, "QueryResponse")
+                    .ok_or("QuickBooks sent a query answer without results")
+            })
     }
 
     async fn attempt(
@@ -200,6 +207,7 @@ pub struct PreparedWrite<'a> {
 }
 
 impl PreparedWrite<'_> {
+    /// The answer is a plain value, because a permit exists for a sandbox company only.
     pub async fn send(self) -> Result<Value> {
         let reply = self.transport.send(self.request).await?;
         let body: Option<Value> = serde_json::from_slice(&reply.body).ok();
@@ -269,10 +277,13 @@ fn field<'v>(value: &'v Value, name: &str) -> Option<&'v Value> {
 
 fn describe(error: &Value, token: &AccessToken) -> String {
     let text = |name| {
-        field(error, name).map(|value| {
-            let text = value.as_str().map_or_else(|| value.to_string(), Into::into);
-            printable(&text.replace(&token.0, "[token removed]"))
-        })
+        let text = match field(error, name)? {
+            Value::String(text) => text.clone(),
+            Value::Number(number) => number.to_string(),
+            // Nothing that QuickBooks documents, so it could hold anything.
+            _ => return None,
+        };
+        Some(printable(&text.replace(&token.0, "[token removed]")))
     };
     let code = text("code").unwrap_or_else(|| "no code".into());
     let message = text("Message").unwrap_or_else(|| "no message".into());
@@ -364,6 +375,8 @@ pub mod tests {
         let value = Reader::new(endpoint(&fake, &clock, &tokens))
             .get("customer/7", &[("a", "b c&d")])
             .await
+            .unwrap()
+            .if_sandbox()
             .unwrap();
         assert_eq!(value["Customer"]["Id"], "7");
         let requests = fake.requests.borrow();

@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
-use super::{Proposal, digest_value, text};
+use super::{Proposal, digest_value, sandbox_only, text};
 
 /// Where records live. Creating one is exclusive and durable, and nothing is
 /// ever replaced: that is what stops a write from happening twice.
@@ -59,13 +59,17 @@ impl<'a> Journal<'a> {
         Ok(digest)
     }
 
+    /// A proposal for a production company is refused, not returned.
     pub fn load(&self, digest: &str) -> Result<Proposal> {
         let bytes = self.read(digest, "proposal")?.with_context(|| {
             format!(
                 "no proposal {digest} is saved on this machine. Make one with `qbo document plan`"
             )
         })?;
-        let proposal: Proposal = serde_json::from_slice(&bytes)?;
+        // The parse error is dropped because it can quote the proposal.
+        let proposal: Proposal = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("the saved proposal {digest} is damaged"))?;
+        sandbox_only(proposal.environment)?;
         ensure!(proposal.digest()? == digest, "proposal digest mismatch");
         Ok(proposal)
     }
@@ -282,6 +286,20 @@ pub mod tests {
         let records = FakeRecords::default();
         assert!(Journal::new(&records).load("../escape").is_err());
         assert!(Journal::new(&records).load(&"a".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn a_damaged_proposal_is_not_quoted() {
+        let records = FakeRecords::default();
+        let digest = "a".repeat(64);
+        let name = format!("{digest}.proposal");
+        records
+            .create(&name, br#"{"version": "Example Bakery"}"#)
+            .unwrap();
+        let error = Journal::new(&records).load(&digest).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("damaged"), "{error}");
+        assert!(!error.contains("Bakery"), "{error}");
     }
 
     #[cfg(unix)]

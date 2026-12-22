@@ -2,19 +2,25 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
+use serde::Serialize;
 
 use crate::{
     app::App,
-    cli::{Cli, Command, CompanyCommand, DateArgs, DocumentCommand, RecordsCommand, ReportCommand},
+    cli::{
+        Cli, Command, CompanyCommand, DateArgs, DocumentCommand, OutputArgs, RecordsCommand,
+        ReportCommand,
+    },
     company::{Alias, connect, manage, select::select},
+    config::QboEnvironment,
     qbo::{
-        documents,
-        export::{self, Directory},
+        contents::{Contents, Destination},
+        documents, export,
         records::{self, Filter},
         reports,
         sales::{
             Sale,
             journal::{Journal, RecordFiles},
+            sandbox_only,
         },
     },
     session::Session,
@@ -58,6 +64,7 @@ pub async fn run(
                 dates,
                 include_inactive,
                 json,
+                output,
             } => {
                 let filter = Filter {
                     include_inactive,
@@ -65,34 +72,39 @@ pub async fn run(
                 };
                 let limit = if all { usize::MAX } else { limit };
                 let session = choose()?;
+                let destination = settle(app, &session, &output)?;
                 let (found, more) = records::list(&session.reader(), kind, &filter, limit).await?;
                 if more {
                     app.console.notice(&format!(
                         "Showing the first {limit}; there are more. Use --limit or --all."
                     ));
                 }
+                let read = found.count(Vec::len);
                 if all {
                     let expected = records::count(&session.reader(), kind, &filter).await?;
-                    if found.len() != expected {
+                    if read != expected {
                         app.console.notice(&format!(
-                            "Warning: QuickBooks sent {} {} records but counts {expected}. The \
-                             books may have changed while they were read; run this again.",
-                            found.len(),
+                            "Warning: QuickBooks sent {read} {} records but counts {expected}. \
+                             The books may have changed while they were read; run this again.",
                             kind.name()
                         ));
                     }
                 }
-                if json {
-                    return Ok(serde_json::to_string_pretty(&found)?);
-                }
-                Ok(records::table(kind, &found))
+                let text = rendered(found, json, |found| records::table(kind, found))?;
+                let plural = if read == 1 { "" } else { "s" };
+                destination.deliver(text, &format!("{read} {} record{plural}", kind.name()))
             }
-            RecordsCommand::Show { kind, id, json } => {
-                let record = records::show(&choose()?.reader(), kind, id.as_deref()).await?;
-                if json {
-                    return Ok(serde_json::to_string_pretty(&record)?);
-                }
-                Ok(records::outline(&record))
+            RecordsCommand::Show {
+                kind,
+                id,
+                json,
+                output,
+            } => {
+                let session = choose()?;
+                let destination = settle(app, &session, &output)?;
+                let record = records::show(&session.reader(), kind, id.as_deref()).await?;
+                let text = rendered(record, json, records::outline)?;
+                destination.deliver(text, &format!("the {} record", kind.name()))
             }
         },
         Command::Report(ReportCommand::List) => Ok(reports::list()),
@@ -103,6 +115,7 @@ pub async fn run(
             basis,
             tax_agency,
             json,
+            output,
         }) => {
             let options = reports::Options {
                 from,
@@ -110,23 +123,32 @@ pub async fn run(
                 basis,
                 tax_agency,
             };
-            let result = reports::run(&choose()?.reader(), report, &options).await?;
-            if json {
-                return Ok(serde_json::to_string_pretty(&result)?);
-            }
-            Ok(reports::render(&result))
+            let session = choose()?;
+            let destination = settle(app, &session, &output)?;
+            let result = reports::run(&session.reader(), report, &options).await?;
+            let text = rendered(result, json, reports::render)?;
+            destination.deliver(text, &format!("the {} report", report.name()))
         }
-        Command::Query { statement } => {
+        Command::Query { statement, output } => {
             let statement = records::single_select(&statement)?;
-            let response = choose()?.reader().query(statement).await?;
+            let session = choose()?;
+            let destination = settle(app, &session, &output)?;
+            let response = session.reader().query(statement).await?;
+            let read = response.count(|response| {
+                let read = response.get("maxResults").and_then(records::whole_number);
+                read.unwrap_or(0)
+            });
             let limited = statement.to_ascii_uppercase().contains("MAXRESULTS");
-            if !limited && response.get("maxResults").is_some_and(|n| n == 100) {
+            if !limited && read == 100 {
                 app.console.notice(
                     "QuickBooks returns 100 records unless told otherwise, so there may be more. \
                      Add MAXRESULTS 1000.",
                 );
             }
-            Ok(serde_json::to_string_pretty(&response)?)
+            destination.deliver(
+                rendered(response, true, |_| String::new())?,
+                "the query result",
+            )
         }
         Command::Export {
             directory,
@@ -137,13 +159,29 @@ pub async fn run(
                 only: &only,
                 dates: filter(dates),
             };
-            let folder = Directory(&directory);
-            let report =
-                export::export(&choose()?, app.clock, app.console, &folder, &request).await?;
+            let report = export::export(app, &choose()?, &directory, &request).await?;
             Ok(format!("{report}\nFolder: {}", directory.display()))
         }
         Command::Document(command) => {
-            let files = RecordFiles::open(&paths.journal)?;
+            // The journal opens only for work on a sandbox company.
+            let open = |environment| {
+                sandbox_only(environment)?;
+                RecordFiles::open(&paths.journal)
+            };
+            if let DocumentCommand::Execute {
+                digest,
+                apply: false,
+            } = command
+            {
+                // Without --company the proposal names the company, and the
+                // journal refuses one that is for production.
+                let config = app.config.load()?;
+                let named = flag.as_ref().and_then(|name| config.companies.get(name));
+                let files = open(named.map_or(QboEnvironment::Sandbox, |r| r.environment))?;
+                return documents::preview(app, &Journal::new(&files), &digest, flag.as_ref());
+            }
+            let session = choose()?;
+            let files = open(session.reader().environment())?;
             let journal = Journal::new(&files);
             match command {
                 DocumentCommand::Plan { kind, file } => {
@@ -151,27 +189,47 @@ pub async fn run(
                         .map_err(anyhow::Error::from)
                         .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
                         .with_context(|| format!("cannot use {}", file.display()))?;
-                    documents::plan(&choose()?, &journal, kind, sale).await
+                    documents::plan(&session, &journal, kind, sale).await
                 }
                 DocumentCommand::PlanSend {
                     kind,
                     id,
                     recipient,
-                } => documents::plan_send(&choose()?, &journal, kind, &id, &recipient).await,
-                DocumentCommand::Execute {
-                    digest,
-                    apply: false,
-                } => documents::preview(app, &journal, &digest, flag.as_ref()),
-                DocumentCommand::Execute {
-                    digest,
-                    apply: true,
-                } => documents::execute(&choose()?, &journal, &digest).await,
+                } => documents::plan_send(&session, &journal, kind, &id, &recipient).await,
+                DocumentCommand::Execute { digest, .. } => {
+                    documents::execute(&session, &journal, &digest).await
+                }
                 DocumentCommand::Reconcile { digest, id } => {
-                    documents::reconcile(&choose()?, &journal, &digest, &id).await
+                    documents::reconcile(&session, &journal, &digest, &id).await
                 }
             }
         }
     }
+}
+
+/// Decides where the answer goes, before anything is read for it.
+fn settle<'a>(
+    app: &'a App<'_>,
+    session: &Session<'_>,
+    output: &'a OutputArgs,
+) -> Result<Destination<'a>> {
+    let environment = session.reader().environment();
+    Destination::settle(app.files, environment, output.output.as_deref())
+}
+
+fn rendered<T: Serialize>(
+    contents: Contents<T>,
+    json: bool,
+    plain: impl FnOnce(&T) -> String,
+) -> Result<Contents<String>> {
+    contents.try_map(|contents| {
+        if json {
+            serde_json::to_string_pretty(&contents)
+                .map_err(|_| "the answer could not be written as JSON")
+        } else {
+            Ok(plain(&contents))
+        }
+    })
 }
 
 async fn company(app: &App<'_>, command: CompanyCommand) -> Result<String> {
@@ -225,6 +283,9 @@ fn ensure_no_company_flag(flag: Option<&Alias>) -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod privacy;
 
 #[cfg(test)]
 mod tests {

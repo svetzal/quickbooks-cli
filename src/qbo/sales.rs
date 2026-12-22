@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{
     api::{Reader, Writer},
@@ -75,6 +75,15 @@ pub struct Proposal {
     review: Value,
     payload: Value,
 }
+
+/// Everything here is made to be read and approved on a screen, and the journal
+/// keeps it, so it is for sandbox companies only.
+pub fn sandbox_only(environment: QboEnvironment) -> Result<()> {
+    ensure!(environment == QboEnvironment::Sandbox, SANDBOX_ONLY);
+    Ok(())
+}
+const SANDBOX_ONLY: &str = "`qbo document` works with sandbox companies only. It prints customers, \
+     addresses and amounts, and production writes are disabled in this release";
 
 fn id(value: &str) -> Result<()> {
     ensure!(
@@ -282,16 +291,24 @@ pub struct Sales<'a> {
     reader: Reader<'a>,
 }
 impl<'a> Sales<'a> {
-    pub fn new(reader: Reader<'a>) -> Self {
-        Self { reader }
+    pub fn new(reader: Reader<'a>) -> Result<Self> {
+        sandbox_only(reader.environment())?;
+        Ok(Self { reader })
+    }
+    async fn query(&self, statement: &str) -> Result<Map<String, Value>> {
+        let response = self.reader.query(statement).await?;
+        response.if_sandbox().context(SANDBOX_ONLY)
     }
     async fn lookup(&self, entity: &str, key: &str) -> Result<Value> {
         id(key)?;
         let path = format!("{}/{key}", entity.to_lowercase());
-        let mut body =
-            self.reader.get(&path, &[]).await.with_context(|| {
-                format!("could not read {path}; no document operation attempted")
-            })?;
+        let mut body = self
+            .reader
+            .get(&path, &[])
+            .await
+            .with_context(|| format!("could not read {path}; no document operation attempted"))?
+            .if_sandbox()
+            .context(SANDBOX_ONLY)?;
         let value = body[entity].take();
         ensure!(value.is_object(), "missing entity in response");
         // CompanyInfo is addressed by the company ID but has an ID of its own.
@@ -302,7 +319,7 @@ impl<'a> Sales<'a> {
         Ok(value)
     }
     async fn preferences(&self) -> Result<Value> {
-        let response = self.reader.query("SELECT * FROM Preferences").await?;
+        let response = self.query("SELECT * FROM Preferences").await?;
         match response.get("Preferences").and_then(Value::as_array) {
             Some(values) if values.len() == 1 => Ok(values[0].clone()),
             _ => bail!("expected exactly one preferences result"),
@@ -315,7 +332,7 @@ impl<'a> Sales<'a> {
             kind.entity(),
             doc
         );
-        let result = self.reader.query(&query).await?;
+        let result = self.query(&query).await?;
         if let Some(matches) = result.get(kind.entity()) {
             ensure!(
                 matches
@@ -622,7 +639,7 @@ pub async fn execute(writer: &Writer<'_>, journal: &Journal<'_>) -> Result<Value
     if let Some(result) = journal.result(&digest)? {
         return Ok(result);
     }
-    let sales = Sales::new(writer.reader());
+    let sales = Sales::new(writer.reader())?;
     let current = match proposal.operation.as_str() {
         "create" => {
             sales

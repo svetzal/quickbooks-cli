@@ -22,11 +22,15 @@ longer work. Fix the secret store and try again, and reconnect if Intuit refuses
 | The broker has no Intuit keys for the environment | The owner stores that environment's client ID and secret in AWS Secrets Manager. See the broker's README. |
 | Intuit no longer accepts the authorization | Run `qbo company connect NAME --environment ...`, or send the client a new link with `qbo company invite`. Reconnecting the same company keeps its grants. |
 | Another company is already connected under that name, or that company under another name | See [Check that it is the right company](connect.md#check-that-it-is-the-right-company). |
+| The records of a production company are never printed | Add `--output FILE`, or use `qbo export DIR`. See [Printed or written to a file](reading.md#printed-or-written-to-a-file). |
+| The file or folder is inside a Git working tree | Choose a place outside any Git repository. |
+| `qbo document` works with sandbox companies only | Production writes are disabled in this release. |
 | QuickBooks refused the request | The message has QuickBooks' fault code and text, and an `intuit_tid`. Intuit's support asks for that ID. |
 | The outcome is unknown | See [When the outcome is unknown](sales.md#when-the-outcome-is-unknown). |
 
-Messages never contain tokens. The detail of a QuickBooks fault is shown for query
-errors only, because other details can hold the contents of a record.
+Messages never contain tokens or the contents of a record. The detail of a
+QuickBooks fault is shown for query errors only, where it repeats your own
+statement. Other details can hold record contents, so they are left out.
 
 ## Repeats and limits
 
@@ -53,6 +57,7 @@ The broker hands over tokens once. If that answer is lost, connect again.
 | Broker URL, names, environments and invitation expiry | `qbo/config.toml` in the platform's configuration folder |
 | Locks | `qbo/locks` beside it |
 | Proposals and results | `qbo-sales` in the platform's local data folder |
+| Captured records | The file or folder that you name with `--output` or `export` |
 
 Do not copy secret-store contents to files, and do not share the addresses that
 Intuit's page returns to.

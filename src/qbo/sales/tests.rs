@@ -58,7 +58,7 @@ impl ContractTransport {
         }
     }
     fn sales(&self) -> Sales<'_> {
-        Sales::new(Reader::new(self.endpoint(QboEnvironment::Sandbox, "123")))
+        Sales::new(Reader::new(self.endpoint(QboEnvironment::Sandbox, "123"))).unwrap()
     }
     /// Runs the whole path of `document execute --apply` for a company that
     /// allows every kind of write.
@@ -771,7 +771,7 @@ async fn reconcile_rejects_mismatches_and_leaves_the_outcome_unknown() {
         .await
         .unwrap();
     journal.save(&p).unwrap();
-    let wrong = Sales::new(Reader::new(fake.endpoint(QboEnvironment::Sandbox, "456")));
+    let wrong = Sales::new(Reader::new(fake.endpoint(QboEnvironment::Sandbox, "456"))).unwrap();
     let before = fake.requests.borrow().len();
     assert!(wrong.reconcile(&p, &journal, "90").await.is_err());
     assert_eq!(fake.requests.borrow().len(), before);

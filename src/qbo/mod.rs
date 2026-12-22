@@ -1,4 +1,5 @@
 pub mod api;
+pub mod contents;
 pub mod date;
 pub mod documents;
 pub mod export;

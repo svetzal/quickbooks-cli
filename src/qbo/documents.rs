@@ -21,7 +21,7 @@ pub async fn plan(
     kind: Kind,
     sale: Sale,
 ) -> Result<String> {
-    let proposal = Sales::new(session.reader()).prepare(kind, sale).await?;
+    let proposal = Sales::new(session.reader())?.prepare(kind, sale).await?;
     save(session, journal, &proposal)
 }
 
@@ -32,7 +32,7 @@ pub async fn plan_send(
     id: &str,
     recipient: &str,
 ) -> Result<String> {
-    let proposal = Sales::new(session.reader())
+    let proposal = Sales::new(session.reader())?
         .prepare_send(kind, id, recipient)
         .await?;
     save(session, journal, &proposal)
@@ -141,7 +141,7 @@ pub async fn reconcile(
     id: &str,
 ) -> Result<String> {
     let proposal = journal.load(digest)?;
-    let document = Sales::new(session.reader())
+    let document = Sales::new(session.reader())?
         .reconcile(&proposal, journal, id)
         .await?;
     Ok(format!(
@@ -244,6 +244,32 @@ mod tests {
         bench.app().forget_company(&alias("acme")).unwrap();
         let output = preview(&bench.app(), &journal, &digest, None).unwrap();
         assert!(output.contains("not connected on this machine"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn a_saved_proposal_for_a_production_company_is_refused_and_not_shown() {
+        let bench = Bench::new(&[Grant::CreateEstimate]);
+        let digest = bench.planned().await;
+        let journal = Journal::new(&bench.records);
+        // Earlier releases could save one.
+        let mut proposal = serde_json::to_value(journal.load(&digest).unwrap()).unwrap();
+        proposal["environment"] = "production".into();
+        let proposal: Proposal = serde_json::from_value(proposal).unwrap();
+        let digest = journal.save(&proposal).unwrap();
+        let requests = bench.quickbooks.requests.borrow().len();
+        let app = bench.app();
+        let session = session(&app, Named::Flag);
+        for result in [
+            preview(&app, &journal, &digest, None),
+            preview(&app, &journal, &digest, Some(&alias("acme"))),
+            execute(&session, &journal, &digest).await,
+            reconcile(&session, &journal, &digest, "90").await,
+        ] {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("sandbox companies only"), "{error}");
+            assert!(!error.contains("Review Customer"), "{error}");
+        }
+        assert_eq!(bench.quickbooks.requests.borrow().len(), requests);
     }
 
     #[tokio::test]

@@ -30,11 +30,16 @@ marked [Mutates with --apply] show a plan until you add --apply.
 Without --company or QBO_COMPANY, the only connected company is used. With several, a command \
 that needs one fails and lists them. A write accepts only the --company flag.
 
+The records of a production company are never printed. Commands that read them write to a \
+private file with --output FILE, and `qbo export DIR` writes to a folder. Records of a sandbox \
+company, which are test data, are printed.
+
 Examples:
   qbo setup --broker-url https://qbo-auth.mojility.ca
   qbo company invite acme --environment production
-  qbo records list invoice --since 2026-01-01 --company acme
-  qbo report run profit-and-loss --from 2026-01-01 --to 2026-03-31 --company acme
+  qbo records list invoice --since 2026-01-01 --output ~/acme-invoices.txt --company acme
+  qbo export ~/acme-2026-q1 --since 2026-01-01 --until 2026-03-31 --company acme
+  qbo report run profit-and-loss --from 2026-01-01 --to 2026-03-31 --company acme-sandbox
 
 Support: info@mojility.ca"
 )]
@@ -59,22 +64,26 @@ pub enum Command {
     /// Run QuickBooks' own reports, such as profit-and-loss
     #[command(subcommand)]
     Report(ReportCommand),
-    /// Run one SELECT statement and print the result as JSON
+    /// Run one SELECT statement and print or write the result as JSON
     #[command(after_help = "\
 QuickBooks returns 100 records unless the statement has MAXRESULTS, and never more than 1000. \
 `qbo records list KIND --all` reads all of them.
 
-Example:
-  qbo query \"SELECT Id, DisplayName FROM Customer WHERE Balance > '0' MAXRESULTS 1000\"")]
+Examples:
+  qbo query \"SELECT Id, DisplayName FROM Customer WHERE Balance > '0' MAXRESULTS 1000\"
+  qbo query \"SELECT * FROM TaxAgency\" --output ~/acme-agencies.json --company acme")]
     Query {
         /// The statement, in Intuit's query language
         statement: String,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Copy a company's records to private local files, one JSON record per line
     #[command(after_help = "\
 Reads QuickBooks and writes files here; nothing in QuickBooks changes. The folder gets one \
 .jsonl file per kind and manifest.json. The command fails, naming the kind, when a file has \
-fewer or more records than QuickBooks counts.
+fewer or more records than QuickBooks counts. Only counts are printed. For a production company \
+the folder must be outside any Git repository.
 
 Employees and time activities are left out unless --only names them. The files hold a \
 company's books in plain text, so delete them when they are no longer needed.
@@ -168,8 +177,13 @@ Example:
         #[arg(long)]
         json: bool,
     },
-    /// Show one company, including its details in QuickBooks
-    #[command(after_help = "Example:\n  qbo company show acme")]
+    /// Show one company and check its connection by reading its details in QuickBooks
+    #[command(after_help = "\
+The details of a production company are read but not printed. The output has a command that \
+writes them to a file, so that a person can confirm that it is the right company.
+
+Example:
+  qbo company show acme")]
     Show {
         /// The company, as named by `qbo company list`
         name: Alias,
@@ -231,19 +245,20 @@ pub struct GrantArgs {
 
 #[derive(Debug, Subcommand)]
 #[command(after_help = "\
-These commands only read.
+These commands only read. For a production company, `list` and `show` need --output.
 
 Examples:
   qbo records kinds
   qbo records list invoice --since 2026-01-01 --until 2026-03-31
-  qbo records list customer --all --json
+  qbo records list customer --all --json --output ~/acme-customers.json --company acme
   qbo records show bill 145")]
 pub enum RecordsCommand {
     /// List records of one kind
     #[command(after_help = "\
 Examples:
   qbo records list invoice --since 2026-01-01
-  qbo records list account --include-inactive --all")]
+  qbo records list account --include-inactive --all
+  qbo records list customer --all --json --output ~/acme-customers.json --company acme")]
     List {
         /// Kind of record, from `qbo records kinds`
         #[arg(value_enum, value_name = "KIND", hide_possible_values = true)]
@@ -259,23 +274,29 @@ Examples:
         /// Include accounts, customers and other list records that were made inactive
         #[arg(long)]
         include_inactive: bool,
-        /// Print the QuickBooks records as JSON
+        /// Give the QuickBooks records as JSON
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// Show one record in full
-    #[command(
-        after_help = "Examples:\n  qbo records show bill 145\n  qbo records show preferences"
-    )]
+    #[command(after_help = "\
+Examples:
+  qbo records show bill 145
+  qbo records show preferences
+  qbo records show company-info --output ~/acme-company.txt --company acme")]
     Show {
         /// Kind of record, from `qbo records kinds`
         #[arg(value_enum, value_name = "KIND", hide_possible_values = true)]
         kind: RecordKind,
         /// QuickBooks ID. Not needed for company-info and preferences
         id: Option<String>,
-        /// Print the QuickBooks record as JSON
+        /// Give the QuickBooks record as JSON
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
     /// List the kinds of record and the filters each accepts, without using the network
     Kinds,
@@ -283,7 +304,7 @@ Examples:
 
 #[derive(Debug, Subcommand)]
 #[command(after_help = "\
-These commands only read.
+These commands only read. For a production company, `run` needs --output.
 
 Examples:
   qbo report list
@@ -292,14 +313,15 @@ Examples:
 pub enum ReportCommand {
     /// List the reports and the options each accepts, without using the network
     List,
-    /// Run one report and print it as an indented table
+    /// Run one report and print or write it as an indented table
     #[command(after_help = "\
 Without dates QuickBooks chooses the period, and the first line of the report says which. \
 Intuit advises a period of six months at most for one report.
 
 Examples:
   qbo report run profit-and-loss --from 2026-01-01 --to 2026-03-31
-  qbo report run aged-payables --to 2026-03-31 --json")]
+  qbo report run aged-payables --to 2026-03-31 --json
+  qbo report run balance-sheet --output ~/acme-balance.txt --company acme")]
     Run {
         /// Report, from `qbo report list`
         #[arg(value_enum, value_name = "NAME", hide_possible_values = true)]
@@ -316,9 +338,11 @@ Examples:
         /// QuickBooks ID of the tax agency, for tax-summary only
         #[arg(long, value_name = "ID")]
         tax_agency: Option<String>,
-        /// Print the QuickBooks report as JSON
+        /// Give the QuickBooks report as JSON
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        output: OutputArgs,
     },
 }
 
@@ -332,6 +356,14 @@ pub struct DateArgs {
     pub until: Option<Date>,
 }
 
+#[derive(Debug, Args)]
+pub struct OutputArgs {
+    /// Write the result to this new private file instead of printing it. A
+    /// production company needs this, and a file outside any Git repository
+    #[arg(long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+}
+
 fn at_least_one(value: &str) -> Result<usize, String> {
     match value.parse() {
         Ok(number) if number > 0 => Ok(number),
@@ -341,8 +373,8 @@ fn at_least_one(value: &str) -> Result<usize, String> {
 
 #[derive(Debug, Subcommand)]
 #[command(after_help = "\
-Planning only reads. Creating and sending are separate proposals, each executed by its own \
-digest, and only in a sandbox company in this release.
+These commands work with sandbox companies only in this release. Planning only reads. Creating \
+and sending are separate proposals, each executed by its own digest.
 
 Examples:
   qbo document plan estimate service.json --company acme-sandbox

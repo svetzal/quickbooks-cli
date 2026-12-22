@@ -10,8 +10,9 @@ use crate::{
     clock::display_time,
     config::{CompanyRecord, QboEnvironment},
     qbo::{
-        api::{Reader, printable},
+        api::printable,
         permit::{Grants, describe},
+        records::company_info,
     },
     session::Session,
 };
@@ -275,8 +276,8 @@ fn keep(
     })
 }
 
-/// Shows the operator which books were approved, because the person at Intuit's
-/// page chose them.
+/// Has the operator check which books were approved, because the person at
+/// Intuit's page chose them.
 async fn confirm(app: &App<'_>, alias: Alias, connection: Connection) -> Result<String> {
     let environment = connection.environment;
     let access = describe(&connection.grants);
@@ -287,6 +288,16 @@ async fn confirm(app: &App<'_>, alias: Alias, connection: Connection) -> Result<
              Check that it is the right company with `qbo company show {alias}`"
         )
     })?;
+    let Some(company) = company.if_sandbox() else {
+        return Ok(format!(
+            "Connected {alias}.\n\n\
+             Environment:  {environment}\n\
+             Access:       {access}\n\n\
+             {}\n\n\
+             If it is not the right company, run `qbo company disconnect {alias} --apply`.",
+            ask_a_person(&alias)
+        ));
+    };
     Ok(format!(
         "Connected {alias}.\n\n\
          Legal name:   {}\n\
@@ -302,14 +313,19 @@ async fn confirm(app: &App<'_>, alias: Alias, connection: Connection) -> Result<
     ))
 }
 
-pub async fn company_info(reader: &Reader<'_>) -> Result<Value> {
-    let mut body = reader
-        .get(&format!("companyinfo/{}", reader.realm()), &[])
-        .await?;
-    match body["CompanyInfo"].take() {
-        info @ Value::Object(_) => Ok(info),
-        _ => bail!("QuickBooks sent no company information"),
-    }
+/// Writes the details of a production company to a file, for a person to read.
+pub fn details_command(alias: &Alias) -> String {
+    format!("qbo records show company-info --output FILE --company {alias}")
+}
+
+/// What to say in place of a production company's details, once they were read.
+pub fn ask_a_person(alias: &Alias) -> String {
+    format!(
+        "QuickBooks answered, so the connection works. The details of a production company are \
+         not printed. Ask a person to confirm that it is the right company, from the file that \
+         this writes:\n  {}",
+        details_command(alias)
+    )
 }
 
 pub fn text(value: &Value, name: &str) -> String {
@@ -322,7 +338,7 @@ pub fn text(value: &Value, name: &str) -> String {
 mod tests {
     use super::*;
     use crate::{
-        app::tests::{Machine, NOW, SANDBOX},
+        app::tests::{Machine, NOW, PRODUCTION_REALM, SANDBOX},
         company::tests::{alias, connection},
         http::{Reply, tests::reply},
         qbo::permit::Grant,
@@ -394,6 +410,52 @@ mod tests {
         assert!(!everything.contains("placeholder"), "{everything}");
         assert!(!everything.contains(&"b".repeat(40)), "{everything}");
         assert_eq!(machine.accounting.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_production_company_is_read_but_its_details_are_not_printed() {
+        let delivery = || {
+            let mut delivery = case("delivery");
+            let mut body: Value = serde_json::from_slice(&delivery.body).unwrap();
+            body["environment"] = json!("production");
+            body["realm_id"] = json!(PRODUCTION_REALM);
+            delivery.body = serde_json::to_vec(&body).unwrap();
+            delivery
+        };
+        let fault = json!({"Fault": {"Error": [{"code": "610", "Message": "Object Not Found",
+            "Detail": "Acme Holdings Ltd."}]}});
+        for invited in [false, true] {
+            for (answer, succeeds) in [(company_reply(), true), (reply(400, &fault), false)] {
+                let machine = Machine::set_up();
+                let app = machine.app();
+                let production = QboEnvironment::Production;
+                if invited {
+                    machine.broker.push([case("create-invitation")]);
+                    invite(&app, alias("acme"), production).await.unwrap();
+                } else {
+                    machine.broker.push([case("create")]);
+                }
+                machine.broker.push([delivery()]);
+                machine.accounting.push([answer]);
+                let result = connect(&app, alias("acme"), Some(production), true).await;
+                assert_eq!(result.is_ok(), succeeds);
+                assert_eq!(machine.accounting.sent().len(), 1);
+                let output = result.unwrap_or_else(|error| format!("{error:#}"));
+                if succeeds {
+                    for expected in [
+                        "Connected acme",
+                        "the connection works",
+                        "qbo records show company-info --output FILE --company acme",
+                    ] {
+                        assert!(output.contains(expected), "{output}");
+                    }
+                }
+                let printed = output + &machine.notices();
+                for private in ["Acme", PRODUCTION_REALM, "Country"] {
+                    assert!(!printed.contains(private), "{private} in {printed}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

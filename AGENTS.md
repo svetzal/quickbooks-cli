@@ -21,6 +21,43 @@ not invent controls, certifications or completed tests for the Intuit
 questionnaire. Proposed privacy and license text needs owner review before
 publication.
 
+## Agents and customer records
+
+Customers' QuickBooks records must never reach an AI provider. Everything that
+`qbo` prints can be read by an agent, so for a production company it prints no
+record contents. It writes them to private local files, and other code processes
+those files. Sandbox companies hold test data, and their records are printed.
+
+(Stacey, 2026-12-22.)
+
+An agent that works with captured production files follows these rules:
+
+- Do not open, print, search or summarize a captured file.
+- Write code that reads the files. Develop that code against sandbox captures or
+  invented data, and then run it on the production files.
+- That code reports only counts, field names, file paths and pass or fail. It
+  never reports names, amounts, IDs or other record contents. This includes
+  exceptions and tracebacks, so catch errors that can quote a value.
+- Write results that contain customer data to files, for a person to read.
+- Keep captures out of Git repositories. Delete them when they are no longer
+  needed.
+
+Rules for changes to this CLI:
+
+- Do not add a way to print production records. There is no bypass flag and no
+  exception for an interactive terminal: agent harnesses can run commands inside
+  a pseudo-terminal, so a terminal check proves nothing here.
+- `Reader` returns every answer as `Contents` in `src/qbo/contents.rs`. Its only
+  ways out are a private file, a count, and a plain value for a sandbox company.
+  Do not add another. Code inside `map` and `try_map` sees the records, so it must
+  not print them, and its errors are fixed text for that reason.
+- Settle the `Destination` before the first request, so that a refusal comes
+  before any token refresh.
+- An error, notice or log line holds counts, kind names and fault codes and
+  messages only. Drop parse errors that can quote the text they failed on.
+- The tests in `src/commands/privacy.rs` run every command that reads a company's
+  books. A new command fails there until it is added.
+
 ## Access rules
 
 Intuit's approval always gives read and write access. This CLI is the only
@@ -36,7 +73,9 @@ property. Keep them structural and keep their tests.
   comes before any token refresh or request.
 - A write must name its company with `--company`. The QBO_COMPANY variable and
   the single-company default do not count.
-- Production writes stay disabled until the owner decides otherwise.
+- Production writes stay disabled until the owner decides otherwise. Until then
+  every `qbo document` command refuses a production company, because a proposal
+  shows customers, amounts and addresses.
 - `qbo company allow --apply` needs a person to type the company's name at a
   terminal. Do not add `--yes` or any other bypass. AI agents run this CLI, and
   an agent must not be able to widen its own permission.
@@ -48,7 +87,7 @@ property. Keep them structural and keep their tests.
 ## Boundaries and tests
 
 `App` in `src/app.rs` holds everything outside the process: secret store,
-configuration, locks, clock, console and HTTP. Tests use the doubles beside each
+configuration, locks, clock, console, captured files and HTTP. Tests use the doubles beside each
 trait. `cargo test` opens no socket and touches no Keychain entry, real clock or
 file. Tests that need real files carry `#[ignore = "integration: ..."]`. Run them
 on purpose with `cargo test -- --ignored`.

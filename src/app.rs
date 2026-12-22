@@ -1,6 +1,6 @@
 use crate::{
-    clock::Clock, config::ConfigStore, console::Console, http::Transport, locks::Locks,
-    secrets::SecretStore,
+    clock::Clock, config::ConfigStore, console::Console, files::Files, http::Transport,
+    locks::Locks, secrets::SecretStore,
 };
 
 /// Everything outside the process, so each command can be tested without it.
@@ -10,6 +10,7 @@ pub struct App<'a> {
     pub locks: &'a dyn Locks,
     pub clock: &'a dyn Clock,
     pub console: &'a dyn Console,
+    pub files: &'a dyn Files,
     pub broker_http: &'a dyn Transport,
     pub accounting_http: &'a dyn Transport,
 }
@@ -20,9 +21,13 @@ pub mod tests {
     use crate::{
         broker::OPERATOR_KEY,
         clock::tests::FakeClock,
-        company::{Connection, tests::alias},
+        company::{
+            Connection,
+            tests::{alias, connection},
+        },
         config::{CompanyRecord, QboEnvironment, tests::FakeConfig},
         console::tests::FakeConsole,
+        files::tests::FakeFiles,
         http::tests::Fake,
         locks::tests::FakeLocks,
         secrets::tests::FakeSecrets,
@@ -35,11 +40,13 @@ pub mod tests {
         pub locks: FakeLocks,
         pub clock: FakeClock,
         pub console: FakeConsole,
+        pub files: FakeFiles,
         pub broker: Fake,
         pub accounting: Fake,
     }
 
     pub const NOW: u64 = 1_000;
+    pub const PRODUCTION_REALM: &str = "9876543210";
 
     impl Machine {
         pub fn new() -> Self {
@@ -49,6 +56,7 @@ pub mod tests {
                 locks: FakeLocks::default(),
                 clock: FakeClock::at(NOW),
                 console: FakeConsole::default(),
+                files: FakeFiles::default(),
                 broker: Fake::default(),
                 accounting: Fake::default(),
             }
@@ -63,6 +71,17 @@ pub mod tests {
                 .set(OPERATOR_KEY, "test-operator-placeholder")
                 .unwrap();
             machine
+        }
+
+        /// A machine with one company, `acme`, whose books are real.
+        pub fn with_production_company() -> Self {
+            Self::set_up().with_company(
+                "acme",
+                &Connection {
+                    environment: QboEnvironment::Production,
+                    ..connection(PRODUCTION_REALM)
+                },
+            )
         }
 
         pub fn with_company(self, name: &str, connection: &Connection) -> Self {
@@ -87,6 +106,7 @@ pub mod tests {
                 locks: &self.locks,
                 clock: &self.clock,
                 console: &self.console,
+                files: &self.files,
                 broker_http: &self.broker,
                 accounting_http: &self.accounting,
             }
