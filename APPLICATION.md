@@ -25,9 +25,12 @@ An earlier Intuit app, gilt, served the single-company release and was deleted o
 - The owner approved the privacy policy and the terms for internal use on
   2026-10-19, and the text that covers client use on 2026-12-22. That text is
   deployed.
+- The owner decided on 2026-12-22 that customers' records do not go to AI
+  providers. The CLI writes a production company's records to local files and never
+  prints them. The deployed privacy text still says that records may be sent to
+  Anthropic and OpenAI. New text waits for the owner's approval.
 - The owner confirmed on 2026-10-19 that ChatGPT model training and Codex
-  environment training are disabled. The privacy text also covers Anthropic. Settle
-  which accounts may receive client records before a client connects.
+  environment training are disabled.
 
 Nothing here certifies MFA enforcement by Intuit, external scans or wider
 organizational controls.
@@ -49,6 +52,8 @@ company:
 - All sixteen reports run, including `tax-summary` for the Canada Revenue Agency.
 - Two commands that ran together after the access token expired made one refresh
   call to the broker. The second command waited and used the new token.
+- `records list`, `report run` and `query` write a new private file with
+  `--output`, and refuse a file that exists.
 - A refused query shows QuickBooks' fault and `intuit_tid`.
 
 An earlier release, with the gilt app, showed that `SELECT * FROM Preferences`
@@ -60,7 +65,8 @@ works and that `GET preferences/ID` does not. It also showed that the ID in
 Local tests cover these:
 
 - revocation through broker contract v3
-- two companies at once, and any production company
+- two companies at once, and any production company, including the refusal to
+  print its records
 - creating and sending estimates and invoices, which need a sandbox company, an
   owner's grant and an owner who has read the proposal
 
