@@ -102,7 +102,7 @@ fn missing_default_collection_is_a_provider_failure() {
 
 #[test]
 fn lookup_propagates_provider_failures_without_falling_back() {
-    use crate::secrets::get_realm_id;
+    use crate::secrets::{PlatformStore, SecretStore, get_realm_id};
     use keyring_core::Error;
 
     let provider = FakeProvider;
@@ -129,7 +129,8 @@ fn lookup_propagates_provider_failures_without_falling_back() {
     }
 
     fail_next("collection search", ServiceError::Unavailable);
-    let error = crate::secrets::delete_all().unwrap_err();
+    // Only an account without a tagged entry gets as far as this search.
+    let error = PlatformStore.delete("company/acme").unwrap_err();
     assert!(matches!(
         error.downcast_ref(),
         Some(Error::PlatformFailure(_))
@@ -163,38 +164,24 @@ fn failed_update_and_create_leave_the_provider_records_untouched() {
 }
 
 #[test]
-fn logout_visits_accounts_in_order_and_stops_at_the_first_provider_error() {
-    use crate::secrets::{
-        delete_all, entry, get_refresh_token, has_refresh_token, set_access_token, set_realm_id,
-        set_refresh_token,
-    };
+fn each_company_has_its_own_entry_and_removing_one_leaves_the_others() {
+    use crate::secrets::{PlatformStore, SecretStore};
     use keyring_core::Error;
 
     let provider = FakeProvider;
-    assert!(!has_refresh_token().unwrap());
-    assert!(matches!(
-        get_refresh_token().unwrap_err().downcast_ref(),
-        Some(Error::NoEntry)
-    ));
+    assert_eq!(PlatformStore.get("company/acme").unwrap(), None);
+    PlatformStore.set("company/acme", "acme fixture").unwrap();
+    PlatformStore.set("company/other", "other fixture").unwrap();
+    assert_eq!(
+        PlatformStore.get("company/acme").unwrap().as_deref(),
+        Some("acme fixture")
+    );
 
-    // Earlier releases stored this entry; logout must still remove it.
-    entry("client-secret")
-        .unwrap()
-        .set_password("client fixture")
-        .unwrap();
-    set_access_token("access fixture").unwrap();
-    set_refresh_token("refresh fixture").unwrap();
-    set_realm_id("realm fixture").unwrap();
-    assert_eq!(get_refresh_token().unwrap(), "refresh fixture");
-    assert!(has_refresh_token().unwrap());
-
-    let expected = [
-        ("client-secret", "client fixture"),
-        ("access-token", "access fixture"),
-        ("refresh-token", "refresh fixture"),
-        ("realm-id", "realm fixture"),
-    ];
     let records = provider.records();
+    let expected = [
+        ("company/acme", "acme fixture"),
+        ("company/other", "other fixture"),
+    ];
     assert_eq!(records.len(), expected.len());
     for (record, (account, value)) in records.iter().zip(expected) {
         assert_eq!(record.collection, "default");
@@ -210,26 +197,25 @@ fn logout_visits_accounts_in_order_and_stops_at_the_first_provider_error() {
         assert_eq!(record.value, value);
     }
 
-    // The client secret is deleted before the prompt for the locked access token.
-    provider.lock_item(&records[1].id);
+    provider.lock_item(&records[0].id);
     fail_next("item unlock", ServiceError::Prompt);
-    let error = delete_all().unwrap_err();
+    let error = PlatformStore.delete("company/acme").unwrap_err();
     assert!(matches!(
         error.downcast_ref(),
         Some(Error::NoStorageAccess(_))
     ));
-    contract::assert_records(&provider, &records[1..].iter().collect::<Vec<_>>());
-
     fail_next("delete", ServiceError::Unavailable);
-    let error = delete_all().unwrap_err();
+    let error = PlatformStore.delete("company/acme").unwrap_err();
     assert!(matches!(
         error.downcast_ref(),
         Some(Error::PlatformFailure(_))
     ));
-    contract::assert_records(&provider, &records[1..].iter().collect::<Vec<_>>());
+    contract::assert_records(&provider, &records.iter().collect::<Vec<_>>());
 
-    delete_all().unwrap();
-    contract::assert_records(&provider, &[]);
+    PlatformStore.delete("company/acme").unwrap();
+    contract::assert_records(&provider, &[&records[1]]);
+    // Removing an absent entry succeeds, so an interrupted removal can be repeated.
+    PlatformStore.delete("company/acme").unwrap();
 }
 
 #[test]

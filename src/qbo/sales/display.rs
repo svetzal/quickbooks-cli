@@ -1,6 +1,7 @@
 //! Human-readable rendering of an exact proposal. Pure: no I/O, no arithmetic
 //! on remote money; values are shown exactly as recorded in the proposal.
-use super::{Kind, MINOR, Proposal};
+use super::{Kind, Proposal};
+use crate::qbo::api::MINOR_VERSION;
 use anyhow::{Result, bail};
 use serde_json::Value;
 use std::fmt::Write;
@@ -13,14 +14,10 @@ pub(super) fn render(p: &Proposal, digest: &str) -> Result<String> {
         _ => bail!("unsupported proposal operation"),
     }
     writeln!(out)?;
-    writeln!(out, "Approval digest: {digest}")?;
-    writeln!(
-        out,
-        "The digest binds the proposal format, operation, kind, environment, company, reference evidence and exact request."
-    )?;
+    writeln!(out, "Digest: {digest}")?;
     write!(
         out,
-        "Approve only after reviewing every value above, as a separate command:\n  qbo document approve {digest}"
+        "The digest binds the proposal format, operation, kind, environment, company, reference evidence and exact request."
     )?;
     Ok(out)
 }
@@ -124,7 +121,7 @@ fn create(out: &mut String, p: &Proposal) -> Result<()> {
     )?;
     writeln!(
         out,
-        "Request at execution: POST /v3/company/{}/{}?minorversion={MINOR}&requestid=<new UUID, journaled before sending>",
+        "Request at execution: POST /v3/company/{}/{}?minorversion={MINOR_VERSION}&requestid=<new UUID, journaled before sending>",
         p.realm,
         p.kind.path()
     )?;
@@ -232,7 +229,7 @@ fn send(out: &mut String, p: &Proposal) -> Result<()> {
     writeln!(out, "QuickBooks total: {} {currency}", show(&d["TotalAmt"]))?;
     writeln!(
         out,
-        "Request at execution: POST /v3/company/{}/{}/{}/send?minorversion={MINOR}&sendTo={recipient}&requestid=<new UUID, journaled before sending>",
+        "Request at execution: POST /v3/company/{}/{}/{}/send?minorversion={MINOR_VERSION}&sendTo={recipient}&requestid=<new UUID, journaled before sending>",
         p.realm,
         p.kind.path(),
         show(&p.source["id"]),

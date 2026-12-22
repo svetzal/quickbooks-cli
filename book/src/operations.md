@@ -33,7 +33,7 @@ files, enable HTTP body logging, or share authorization callback URLs.
 
 ## Broker protocol migration
 
-The executable contract is `contracts/broker-v2.json`. Version 2 polling
+The executable contract is `contracts/broker-v3.json`. Version 2 polling
 uses `Authorization: Bearer <poll secret>` and rejects version 1's
 `poll_secret` query parameter. Upgrade the CLI and start a fresh login;
 existing pending sessions should be abandoned. There is no insecure query

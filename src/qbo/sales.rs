@@ -1,23 +1,23 @@
-//! Narrow, reviewed Canadian service sales. Preparation performs GETs only.
-use crate::{
-    config::QboEnvironment,
-    http::{self, Transport},
-    qbo::client::QboClient,
-};
+//! Narrow, reviewed Canadian service sales. Preparation only reads.
+use std::collections::BTreeMap;
+
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::Write,
-    path::{Path, PathBuf},
+
+use super::{
+    api::{Reader, Writer},
+    date,
+    permit::Grant,
 };
+use crate::config::QboEnvironment;
 
 mod display;
+pub mod journal;
+
+use journal::{Journal, Outcome};
 
 const VERSION: u32 = 1;
-const MINOR: &str = "75";
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -32,7 +32,7 @@ impl Kind {
             Self::Invoice => "Invoice",
         }
     }
-    fn path(self) -> &'static str {
+    pub fn path(self) -> &'static str {
         match self {
             Self::Estimate => "estimate",
             Self::Invoice => "invoice",
@@ -71,7 +71,7 @@ pub struct Proposal {
     kind: Kind,
     operation: String,
     source: Value,
-    /// Remote evidence and calculated totals are included in the approval digest.
+    /// Remote evidence and calculated totals are included in the digest.
     review: Value,
     payload: Value,
 }
@@ -97,34 +97,6 @@ fn email(value: &str) -> Result<()> {
     );
     Ok(())
 }
-fn date(value: &str) -> Result<()> {
-    let bytes = value.as_bytes();
-    ensure!(
-        bytes.len() == 10
-            && bytes[4] == b'-'
-            && bytes[7] == b'-'
-            && bytes
-                .iter()
-                .enumerate()
-                .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit()),
-        "date must be YYYY-MM-DD"
-    );
-    let y: u32 = value[..4].parse()?;
-    let m: u32 = value[5..7].parse()?;
-    let d: u32 = value[8..].parse()?;
-    let days = match m {
-        4 | 6 | 9 | 11 => 30,
-        2 if y.is_multiple_of(4) && (!y.is_multiple_of(100) || y.is_multiple_of(400)) => 29,
-        2 => 28,
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        _ => 0,
-    };
-    ensure!(
-        (1900..=9999).contains(&y) && d > 0 && d <= days,
-        "invalid calendar date"
-    );
-    Ok(())
-}
 /// Support only a single historic effective rate agreeing with the current rate.
 /// Multiple schedules need broader date semantics and remain unsupported.
 fn effective_rate_date(tax: &Value, txn_date: &str, percent: i64) -> Result<Option<String>> {
@@ -140,7 +112,7 @@ fn effective_rate_date(tax: &Value, txn_date: &str, percent: i64) -> Result<Opti
     );
     let effective = text(&rates[0], "EffectiveDate")?;
     let day = effective.get(..10).context("invalid effective date")?;
-    date(day)?;
+    date::check(day)?;
     ensure!(
         supported_effective_timestamp(effective) && day <= txn_date,
         "future or malformed effective tax date unsupported"
@@ -234,21 +206,62 @@ impl Proposal {
         Ok(())
     }
     /// Write capability is sandbox only in this release, including sending.
-    fn check_writable(&self, environment: QboEnvironment, realm: &str) -> Result<()> {
+    pub fn check_writable(&self, environment: QboEnvironment, realm: &str) -> Result<()> {
         ensure!(
             environment == QboEnvironment::Sandbox && self.environment == QboEnvironment::Sandbox,
             "production writes, including sending, are disabled in this release"
         );
         self.check_binding(environment, realm)
     }
-    pub fn check_execution(
-        &self,
-        environment: QboEnvironment,
-        realm: &str,
-        journal: &Journal,
-    ) -> Result<()> {
-        self.check_writable(environment, realm)?;
-        journal.require_approval(self)
+
+    pub fn belongs_to(&self, environment: QboEnvironment, realm: &str) -> bool {
+        self.environment == environment && self.realm == realm
+    }
+
+    /// The permission this proposal needs.
+    pub fn grant(&self) -> Result<Grant> {
+        match (self.operation.as_str(), self.kind) {
+            ("create", Kind::Estimate) => Ok(Grant::CreateEstimate),
+            ("create", Kind::Invoice) => Ok(Grant::CreateInvoice),
+            ("send", Kind::Estimate) => Ok(Grant::SendEstimate),
+            ("send", Kind::Invoice) => Ok(Grant::SendInvoice),
+            _ => bail!("unsupported proposal operation"),
+        }
+    }
+
+    /// The one request that executing this proposal sends.
+    pub fn write(&self) -> Result<Write<'_>> {
+        match self.operation.as_str() {
+            "create" => Ok(Write {
+                path: self.kind.path().into(),
+                send_to: None,
+                body: Some(&self.payload),
+            }),
+            "send" => Ok(Write {
+                path: format!("{}/{}/send", self.kind.path(), text(&self.source, "id")?),
+                send_to: Some(text(&self.source, "recipient")?),
+                body: None,
+            }),
+            _ => bail!("unsupported proposal operation"),
+        }
+    }
+
+    /// One line for a person, once QuickBooks has confirmed the outcome.
+    pub fn outcome(&self, document: &Value) -> String {
+        let name = self.kind.path();
+        let id = document["Id"].as_str().unwrap_or("without an ID");
+        let number = document["DocNumber"]
+            .as_str()
+            .map_or_else(String::new, |n| format!(", number {n}"));
+        let total = &document["TotalAmt"];
+        let currency = document["CurrencyRef"]["value"].as_str().unwrap_or("");
+        match self.operation.as_str() {
+            "send" => format!(
+                "Sent {name} {id}{number} to {}.",
+                self.source["recipient"].as_str().unwrap_or("its recipient")
+            ),
+            _ => format!("Created {name} {id}{number}, total {total} {currency}."),
+        }
     }
 
     /// Human-readable exact proposal, ending with its approval digest.
@@ -257,118 +270,43 @@ impl Proposal {
     }
 }
 
-/// An approval names exactly what was reviewed; any difference invalidates it.
-#[derive(Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Approval {
-    digest: String,
-    version: u32,
-    operation: String,
-    kind: Kind,
-    environment: QboEnvironment,
-    realm: String,
-}
-impl Approval {
-    fn of(p: &Proposal) -> Result<Self> {
-        Ok(Self {
-            digest: p.digest()?,
-            version: p.version,
-            operation: p.operation.clone(),
-            kind: p.kind,
-            environment: p.environment,
-            realm: p.realm.clone(),
-        })
-    }
+/// The parts of a write request that the proposal decides.
+pub struct Write<'a> {
+    pub path: String,
+    pub send_to: Option<&'a str>,
+    pub body: Option<&'a Value>,
 }
 
-/// Journal state of one proposal's single permitted write.
-pub enum Outcome {
-    NotAttempted,
-    /// A claim exists without a confirmed result: reconcile by reading, never retry.
-    Unknown,
-    Confirmed(Value),
+/// Reads that prepare and check sales documents.
+pub struct Sales<'a> {
+    reader: Reader<'a>,
 }
-
-pub struct Sales<'a, T> {
-    transport: &'a T,
-    builder: reqwest::Client,
-    environment: QboEnvironment,
-    realm: &'a str,
-    token: &'a str,
-}
-impl QboClient {
-    pub fn sales(&self) -> Sales<'_, reqwest::Client> {
-        Sales {
-            transport: &self.http,
-            builder: self.http.clone(),
-            environment: self.environment,
-            realm: &self.realm_id,
-            token: &self.access_token,
-        }
+impl<'a> Sales<'a> {
+    pub fn new(reader: Reader<'a>) -> Self {
+        Self { reader }
     }
-}
-impl<'a, T: Transport> Sales<'a, T> {
-    fn request(&self, method: reqwest::Method, path: &str) -> Result<reqwest::RequestBuilder> {
-        id(self.realm)?;
-        Ok(self
-            .builder
-            .request(
-                method,
-                format!(
-                    "{}/v3/company/{}/{}",
-                    self.environment.api_base_url(),
-                    self.realm,
-                    path
-                ),
-            )
-            .bearer_auth(self.token)
-            .header("Accept", "application/json")
-            .query(&[("minorversion", MINOR)]))
-    }
-    pub async fn lookup(&self, entity: &str, key: &str) -> Result<Value> {
-        let name = match entity {
-            "companyinfo" => "CompanyInfo",
-            "preferences" => "Preferences",
-            "customer" => "Customer",
-            "item" => "Item",
-            "taxcode" => "TaxCode",
-            "taxrate" => "TaxRate",
-            "term" => "Term",
-            "estimate" => "Estimate",
-            "invoice" => "Invoice",
-            _ => bail!("unsupported lookup entity"),
-        };
+    async fn lookup(&self, entity: &str, key: &str) -> Result<Value> {
         id(key)?;
-        let request = if entity == "preferences" {
-            self.request(reqwest::Method::GET, "query")?
-                .query(&[("query", "SELECT * FROM Preferences")])
-        } else {
-            self.request(reqwest::Method::GET, &format!("{entity}/{key}"))?
-        };
-        let reply = self.transport.send(request.build()?).await?;
-        if !reply.status.is_success() && !matches!(reply.status.as_u16(), 401 | 403) {
-            bail!(
-                "QuickBooks lookup rejected (HTTP {}); no document operation attempted",
-                reply.status
-            );
-        }
-        let envelope: Value = http::parse(reply)?;
-        let value = if entity == "preferences" {
-            let values = envelope["QueryResponse"][name]
-                .as_array()
-                .context("missing preferences query result")?;
-            ensure!(values.len() == 1, "expected exactly one preferences result");
-            values[0].clone()
-        } else {
-            envelope
-                .get(name)
-                .context("missing entity in response")?
-                .clone()
-        };
-        if !matches!(entity, "preferences" | "companyinfo") {
-            ensure!(text(&value, "Id")? == key, "lookup returned wrong ID");
-        }
+        let path = format!("{}/{key}", entity.to_lowercase());
+        let mut body =
+            self.reader.get(&path, &[]).await.with_context(|| {
+                format!("could not read {path}; no document operation attempted")
+            })?;
+        let value = body[entity].take();
+        ensure!(value.is_object(), "missing entity in response");
+        // CompanyInfo is addressed by the company ID but has an ID of its own.
+        ensure!(
+            entity == "CompanyInfo" || text(&value, "Id")? == key,
+            "lookup returned wrong ID"
+        );
         Ok(value)
+    }
+    async fn preferences(&self) -> Result<Value> {
+        let response = self.reader.query("SELECT * FROM Preferences").await?;
+        match response.get("Preferences").and_then(Value::as_array) {
+            Some(values) if values.len() == 1 => Ok(values[0].clone()),
+            _ => bail!("expected exactly one preferences result"),
+        }
     }
     async fn check_doc_number(&self, kind: Kind, doc: &str) -> Result<()> {
         // The restricted alphabet is validated before building this query.
@@ -377,18 +315,7 @@ impl<'a, T: Transport> Sales<'a, T> {
             kind.entity(),
             doc
         );
-        let reply = self
-            .transport
-            .send(
-                self.request(reqwest::Method::GET, "query")?
-                    .query(&[("query", query)])
-                    .build()?,
-            )
-            .await?;
-        let envelope: Value = http::parse(reply)?;
-        let result = envelope["QueryResponse"]
-            .as_object()
-            .context("missing query response")?;
+        let result = self.reader.query(&query).await?;
         if let Some(matches) = result.get(kind.entity()) {
             ensure!(
                 matches
@@ -401,8 +328,8 @@ impl<'a, T: Transport> Sales<'a, T> {
         Ok(())
     }
     async fn company(&self) -> Result<Value> {
-        let company = self.lookup("companyinfo", self.realm).await?;
-        let prefs = self.lookup("preferences", self.realm).await?;
+        let company = self.lookup("CompanyInfo", self.reader.realm()).await?;
+        let prefs = self.preferences().await?;
         ensure!(
             company["Country"] == "CA",
             "only Canadian companies supported"
@@ -426,7 +353,7 @@ impl<'a, T: Transport> Sales<'a, T> {
         if let Some(recipient) = &sale.recipient {
             email(recipient)?;
         }
-        date(&sale.date)?;
+        date::check(&sale.date)?;
         ensure!(
             !sale.lines.is_empty()
                 && sale.lines.len() <= 50
@@ -440,7 +367,7 @@ impl<'a, T: Transport> Sales<'a, T> {
                     .due_date
                     .as_deref()
                     .context("invoice requires explicit due date")?;
-                date(due)?;
+                date::check(due)?;
                 ensure!(due >= sale.date.as_str(), "due date precedes transaction");
             }
             Kind::Estimate => ensure!(
@@ -475,7 +402,7 @@ impl<'a, T: Transport> Sales<'a, T> {
             ),
             None => bail!("document numbering preference missing"),
         }
-        let customer = self.lookup("customer", &sale.customer).await?;
+        let customer = self.lookup("Customer", &sale.customer).await?;
         active(&customer)?;
         ensure!(
             customer["CurrencyRef"]["value"]
@@ -488,7 +415,7 @@ impl<'a, T: Transport> Sales<'a, T> {
             "projects unsupported"
         );
         let terms = if let Some(key) = &sale.terms {
-            let t = self.lookup("term", key).await?;
+            let t = self.lookup("Term", key).await?;
             active(&t)?;
             Some(t)
         } else {
@@ -513,10 +440,10 @@ impl<'a, T: Transport> Sales<'a, T> {
                 .checked_mul(i64::from(line.quantity))
                 .context("amount overflow")?;
             subtotal = subtotal.checked_add(amount).context("subtotal overflow")?;
-            let item = self.lookup("item", &line.item).await?;
+            let item = self.lookup("Item", &line.item).await?;
             active(&item)?;
             ensure!(item["Type"] == "Service", "only service items supported");
-            let code = self.lookup("taxcode", &line.tax_code).await?;
+            let code = self.lookup("TaxCode", &line.tax_code).await?;
             active(&code)?;
             let details = code["SalesTaxRateList"]["TaxRateDetail"]
                 .as_array()
@@ -528,7 +455,7 @@ impl<'a, T: Transport> Sales<'a, T> {
                 "only one non-compounding sales rate supported"
             );
             let rate_id = text(&details[0]["TaxRateRef"], "value")?;
-            let tax = self.lookup("taxrate", rate_id).await?;
+            let tax = self.lookup("TaxRate", rate_id).await?;
             active(&tax)?;
             ensure!(
                 tax["SpecialTaxType"].as_str().is_none_or(|s| s == "NONE"),
@@ -591,8 +518,8 @@ impl<'a, T: Transport> Sales<'a, T> {
         }
         Ok(Proposal {
             version: VERSION,
-            environment: self.environment,
-            realm: self.realm.into(),
+            environment: self.reader.environment(),
+            realm: self.reader.realm().into(),
             kind,
             operation: "create".into(),
             source: serde_json::to_value(&sale)?,
@@ -604,7 +531,7 @@ impl<'a, T: Transport> Sales<'a, T> {
         id(key)?;
         email(recipient)?;
         let identity = self.company().await?;
-        let document = self.lookup(kind.path(), key).await?;
+        let document = self.lookup(kind.entity(), key).await?;
         ensure!(
             document["CurrencyRef"]["value"] == "CAD"
                 && document["GlobalTaxCalculation"] == "TaxExcluded"
@@ -636,8 +563,8 @@ impl<'a, T: Transport> Sales<'a, T> {
         // Only documents created and recorded by this release can be sent (checked by journal).
         Ok(Proposal {
             version: VERSION,
-            environment: self.environment,
-            realm: self.realm.into(),
+            environment: self.reader.environment(),
+            realm: self.reader.realm().into(),
             kind,
             operation: "send".into(),
             source: json!({"id":key,"recipient":recipient}),
@@ -645,117 +572,15 @@ impl<'a, T: Transport> Sales<'a, T> {
             payload: Value::Null,
         })
     }
-    pub async fn execute(&self, proposal: &Proposal, journal: &Journal) -> Result<Value> {
-        proposal.check_execution(self.environment, self.realm, journal)?;
-        let digest = proposal.digest()?;
-        if let Some(result) = journal.result(&digest)? {
-            return Ok(result);
-        }
-        let current = match proposal.operation.as_str() {
-            "create" => {
-                self.prepare(
-                    proposal.kind,
-                    serde_json::from_value(proposal.source.clone())?,
-                )
-                .await?
-            }
-            "send" => {
-                self.prepare_send(
-                    proposal.kind,
-                    text(&proposal.source, "id")?,
-                    text(&proposal.source, "recipient")?,
-                )
-                .await?
-            }
-            _ => bail!("unsupported proposal operation"),
-        };
-        ensure!(
-            &current == proposal,
-            "preflight changed; prepare and review again"
-        );
-        if proposal.operation == "send" {
-            journal.require_created(proposal)?;
-        }
-        let request_id = uuid::Uuid::new_v4().to_string();
-        let mut request = if proposal.operation == "create" {
-            self.request(reqwest::Method::POST, proposal.kind.path())?
-                .json(&proposal.payload)
-        } else {
-            self.request(
-                reqwest::Method::POST,
-                &format!(
-                    "{}/{}/send",
-                    proposal.kind.path(),
-                    text(&proposal.source, "id")?
-                ),
-            )?
-            .query(&[("sendTo", text(&proposal.source, "recipient")?)])
-            .header("Content-Type", "application/octet-stream")
-            .body(Vec::new())
-        };
-        request = request.query(&[("requestid", &request_id)]);
-        let request = request.build()?;
-        // Durable exclusive claim precedes the first POST. Every failure thereafter is unknown.
-        journal.claim(&digest, proposal, &request_id)?;
-        if proposal.operation == "send" {
-            let key = digest_value(&json!([
-                proposal.kind,
-                proposal.realm,
-                text(&proposal.source, "id")?
-            ]))?;
-            journal.write_new(&journal.path(&key, "send-attempt")?, request_id.as_bytes())?;
-        } else {
-            // Review evidence can change while the exact accounting payload stays the same.
-            // A fresh approval must not bypass an earlier ambiguous identical creation.
-            let key = digest_value(&json!([
-                proposal.environment,
-                proposal.realm,
-                proposal.kind,
-                proposal.payload
-            ]))?;
-            journal.write_new(
-                &journal.path(&key, "create-attempt")?,
-                &serde_json::to_vec(&json!({"digest":digest,"requestid":request_id}))?,
-            )?;
-        }
-        let reply = self.transport.send(request).await.map_err(|_| {
-            anyhow::anyhow!(
-                "outcome unknown; reconcile journal and remote document; never blindly retry"
-            )
-        })?;
-        ensure!(
-            reply.status.is_success(),
-            "write not confirmed; reconcile journal; no automatic retry"
-        );
-        let body: Value = serde_json::from_slice(&reply.body)
-            .map_err(|_| anyhow::anyhow!("write response invalid; outcome unknown; reconcile"))?;
-        let document = body
-            .get(proposal.kind.entity())
-            .context("write outcome unknown; missing document; reconcile")?;
-        id(text(document, "Id")?)?;
-        if proposal.operation == "send" {
-            ensure!(
-                document["Id"] == proposal.source["id"] && document["EmailStatus"] == "EmailSent",
-                "send not confirmed; reconcile without retry"
-            );
-        } else {
-            ensure!(
-                document["EmailStatus"] == "NotSet",
-                "unexpected email state; reconcile without retry"
-            );
-        }
-        journal.complete(&digest, proposal, document)?;
-        Ok(document.clone())
-    }
     /// Resolves an unknown outcome by reading one named document. It never
     /// sends a POST; a mismatch or an unsent document leaves the outcome unknown.
     pub async fn reconcile(
         &self,
         proposal: &Proposal,
-        journal: &Journal,
+        journal: &Journal<'_>,
         document_id: &str,
     ) -> Result<Value> {
-        proposal.check_binding(self.environment, self.realm)?;
+        proposal.check_binding(self.reader.environment(), self.reader.realm())?;
         id(document_id)?;
         let digest = proposal.digest()?;
         match journal.outcome(&digest)? {
@@ -771,11 +596,11 @@ impl<'a, T: Transport> Sales<'a, T> {
                 "send reconciliation must read the proposal's own document"
             );
         }
-        let document = self.lookup(proposal.kind.path(), document_id).await?;
+        let document = self.lookup(proposal.kind.entity(), document_id).await?;
         match proposal.operation.as_str() {
             "create" => ensure!(
                 matches_payload(&proposal.payload, &document),
-                "remote document does not match the approved payload; nothing recorded"
+                "remote document does not match the proposed payload; nothing recorded"
             ),
             "send" => {
                 ensure!(
@@ -790,7 +615,74 @@ impl<'a, T: Transport> Sales<'a, T> {
     }
 }
 
-/// True when every approved field and service line is present remotely with the
+/// Performs the one permitted write, at most once ever for its digest.
+pub async fn execute(writer: &Writer<'_>, journal: &Journal<'_>) -> Result<Value> {
+    let proposal = writer.permit().proposal();
+    let digest = proposal.digest()?;
+    if let Some(result) = journal.result(&digest)? {
+        return Ok(result);
+    }
+    let sales = Sales::new(writer.reader());
+    let current = match proposal.operation.as_str() {
+        "create" => {
+            sales
+                .prepare(
+                    proposal.kind,
+                    serde_json::from_value(proposal.source.clone())?,
+                )
+                .await?
+        }
+        "send" => {
+            sales
+                .prepare_send(
+                    proposal.kind,
+                    text(&proposal.source, "id")?,
+                    text(&proposal.source, "recipient")?,
+                )
+                .await?
+        }
+        _ => bail!("unsupported proposal operation"),
+    };
+    ensure!(
+        &current == proposal,
+        "preflight changed: QuickBooks no longer matches what this proposal shows. Plan and \
+         review it again"
+    );
+    if proposal.operation == "send" {
+        journal.require_created(proposal)?;
+    }
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let request = writer.prepare(&request_id).await?;
+    // The durable claim comes before the POST. Every failure after it is an unknown outcome.
+    journal.claim(proposal, &digest, &request_id)?;
+    let unknown = || {
+        format!(
+            "the write is not confirmed and its outcome is unknown. Do not run it again. Find the \
+             document in QuickBooks, then record it with \
+             `qbo document reconcile {digest} --id DOCUMENT_ID`"
+        )
+    };
+    let body = request.send().await.with_context(unknown)?;
+    let document = body
+        .get(proposal.kind.entity())
+        .with_context(unknown)
+        .and_then(|document| {
+            id(text(document, "Id")?).with_context(unknown)?;
+            Ok(document)
+        })?;
+    if proposal.operation == "send" {
+        ensure!(
+            document["Id"] == proposal.source["id"] && document["EmailStatus"] == "EmailSent",
+            unknown()
+        );
+    } else {
+        ensure!(document["EmailStatus"] == "NotSet", unknown());
+    }
+    journal.complete(&digest, proposal, document)?;
+    Ok(document.clone())
+}
+
+/// True when every proposed field and service line is present remotely with the
 /// same value. QuickBooks adds IDs, names, totals and subtotal lines.
 fn matches_payload(payload: &Value, document: &Value) -> bool {
     let Some(remote) = document["Line"].as_array() else {
@@ -834,177 +726,6 @@ fn subset(expected: &Value, actual: &Value) -> bool {
     }
 }
 
-/// Private durable records contain proposals and identifiers, never authorization material.
-pub struct Journal {
-    root: PathBuf,
-}
-impl Journal {
-    pub fn open(root: &Path) -> Result<Self> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-            match fs::DirBuilder::new().mode(0o700).create(root) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e.into()),
-            }
-            let meta = fs::symlink_metadata(root)?;
-            ensure!(
-                meta.is_dir()
-                    && !meta.file_type().is_symlink()
-                    && meta.permissions().mode() & 0o077 == 0,
-                "journal must be a private directory (0700)"
-            );
-            Ok(Self { root: root.into() })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = root;
-            bail!("durable private journal requires Unix permissions")
-        }
-    }
-    fn path(&self, key: &str, extension: &str) -> Result<PathBuf> {
-        ensure!(
-            key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
-            "invalid proposal digest"
-        );
-        Ok(self.root.join(format!("{key}.{extension}")))
-    }
-    fn write_new(&self, path: &Path, data: &[u8]) -> Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(path)
-            .context("record already exists or cannot be claimed; reconcile instead of retrying")?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        fs::File::open(&self.root)?.sync_all()?;
-        Ok(())
-    }
-    pub fn save(&self, proposal: &Proposal) -> Result<String> {
-        let digest = proposal.digest()?;
-        if self.path(&digest, "proposal")?.try_exists()? {
-            ensure!(
-                self.load(&digest)? == *proposal,
-                "existing proposal differs"
-            );
-            return Ok(digest);
-        }
-        self.write_new(
-            &self.path(&digest, "proposal")?,
-            &serde_json::to_vec_pretty(proposal)?,
-        )?;
-        Ok(digest)
-    }
-    pub fn load(&self, digest: &str) -> Result<Proposal> {
-        let p: Proposal = serde_json::from_slice(&fs::read(self.path(digest, "proposal")?)?)?;
-        ensure!(p.digest()? == digest, "proposal digest mismatch");
-        Ok(p)
-    }
-    /// Records explicit approval of one saved proposal for the active connection.
-    /// Approval never executes anything and performs no HTTP.
-    pub fn approve(&self, digest: &str, environment: QboEnvironment, realm: &str) -> Result<()> {
-        let p = self.load(digest)?;
-        p.check_writable(environment, realm)?;
-        let approval = Approval::of(&p)?;
-        let path = self.path(digest, "approval")?;
-        if path.try_exists()? {
-            return self.require_approval(&p);
-        }
-        self.write_new(&path, &serde_json::to_vec_pretty(&approval)?)
-    }
-    fn require_approval(&self, p: &Proposal) -> Result<()> {
-        let digest = p.digest()?;
-        let bytes = fs::read(self.path(&digest, "approval")?).context(
-            "explicit approval required: review, then run `qbo document approve DIGEST`",
-        )?;
-        let approval: Approval = serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("approval record invalid; prepare a new proposal"))?;
-        ensure!(
-            approval == Approval::of(p)?,
-            "approval does not match this proposal's digest, kind, environment and company"
-        );
-        Ok(())
-    }
-    fn claim(&self, digest: &str, p: &Proposal, request_id: &str) -> Result<()> {
-        self.write_new(&self.path(digest,"attempt")?, &serde_json::to_vec(&json!({"proposal":p,"requestid":request_id,"outcome":"unknown; reconcile manually"}))?)
-    }
-    pub fn outcome(&self, digest: &str) -> Result<Outcome> {
-        let path = self.path(digest, "result")?;
-        if path.try_exists()? {
-            return Ok(Outcome::Confirmed(serde_json::from_slice(&fs::read(
-                path,
-            )?)?));
-        }
-        if self.path(digest, "attempt")?.try_exists()? {
-            return Ok(Outcome::Unknown);
-        }
-        Ok(Outcome::NotAttempted)
-    }
-    /// Confirmed result for replay, or an error when the outcome is unknown.
-    pub fn result(&self, digest: &str) -> Result<Option<Value>> {
-        match self.outcome(digest)? {
-            Outcome::Confirmed(document) => Ok(Some(document)),
-            Outcome::NotAttempted => Ok(None),
-            Outcome::Unknown => bail!(
-                "previous outcome unknown or in progress; do not retry. Find the document in QuickBooks, then run `qbo document reconcile DIGEST --id DOCUMENT_ID`"
-            ),
-        }
-    }
-    fn complete(&self, digest: &str, p: &Proposal, document: &Value) -> Result<()> {
-        if p.operation == "create" {
-            let key = digest_value(&json!([p.kind, p.realm, text(document, "Id")?]))?;
-            self.write_new(&self.path(&key, "created")?, digest.as_bytes())?;
-        }
-        self.write_new(
-            &self.path(digest, "result")?,
-            &serde_json::to_vec(document)?,
-        )
-    }
-    fn require_created(&self, p: &Proposal) -> Result<()> {
-        let key = digest_value(&json!([p.kind, p.realm, text(&p.source, "id")?]))?;
-        let digest = fs::read_to_string(self.path(&key, "created")?)
-            .context("sending requires a document created and recorded by this release")?;
-        let original: Value = serde_json::from_slice(&fs::read(self.path(&digest, "result")?)?)?;
-        // QuickBooks increments SyncToken on every change to a transaction.
-        let current = &p.review["document"];
-        ensure!(
-            original["Id"] == current["Id"] && original["SyncToken"] == current["SyncToken"],
-            "document changed since creation (SyncToken differs); remote edits unsupported in this release"
-        );
-        ensure!(
-            !self.path(&key, "send-attempt")?.try_exists()?,
-            "sending already attempted; reconcile manually"
-        );
-        Ok(())
-    }
-    pub fn inspect(&self, digest: &str) -> Result<String> {
-        let p = self.load(digest)?;
-        let attempt = self.path(digest, "attempt")?;
-        let status = if attempt.try_exists()? {
-            fs::read_to_string(attempt)?
-        } else {
-            "not attempted".into()
-        };
-        let result_path = self.path(digest, "result")?;
-        let confirmation = if result_path.try_exists()? {
-            format!("confirmed: {}", fs::read_to_string(result_path)?)
-        } else {
-            "not confirmed".into()
-        };
-        Ok(format!(
-            "{}\n\nAttempt record: {}\nOutcome: {}\nResolve an unknown outcome with read-only `qbo document reconcile DIGEST --id DOCUMENT_ID`; nothing here retries a write.",
-            p.display()?,
-            status,
-            confirmation
-        ))
-    }
-}
 fn digest_value(value: &Value) -> Result<String> {
     Ok(ring::digest::digest(
         &ring::digest::SHA256,
@@ -1017,4 +738,4 @@ fn digest_value(value: &Value) -> Result<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

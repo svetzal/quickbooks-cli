@@ -51,6 +51,9 @@ path = "src/credential_store_lab.rs"
 TOML
 cargo update --offline -p qbo
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$lab/target}
+# Gives current sources the function names that the contract calls. Older
+# revisions have those functions and ignore this.
+export RUSTFLAGS="${RUSTFLAGS:-} --cfg credential_lab"
 cargo build --locked --bin credential-store-lab "${features[@]}"
 
 gnome-keyring-daemon --version

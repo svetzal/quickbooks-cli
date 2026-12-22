@@ -1,107 +1,231 @@
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
 
-use crate::config::QboEnvironment;
+use clap::{Args, Parser, Subcommand};
 
+use crate::{
+    company::Alias,
+    config::QboEnvironment,
+    qbo::{permit::Grant, sales::Kind},
+};
+
+/// Read QuickBooks Online companies, and plan and create sales documents.
 #[derive(Debug, Parser)]
-#[command(name = "qbo")]
-#[command(about = "QuickBooks Online command-line tools for Mojility")]
-#[command(after_help = "Support: info@mojility.ca")]
+#[command(
+    name = "qbo",
+    version,
+    after_help = "\
+Every company starts read-only. Commands marked [Mutates] change something; those \
+marked [Mutates with --apply] show a plan until you add --apply.
+
+Without --company or QBO_COMPANY, the only connected company is used. With several, a command \
+that needs one fails and lists them. A write accepts only the --company flag.
+
+Examples:
+  qbo setup --broker-url https://qbo-auth.mojility.ca
+  qbo company invite acme --environment production
+  qbo company list
+
+Support: info@mojility.ca"
+)]
 pub struct Cli {
+    /// Company to read or write, as named by `qbo company list` [env: QBO_COMPANY]
+    #[arg(long, global = true, value_name = "NAME")]
+    pub company: Option<Alias>,
     #[command(subcommand)]
     pub command: Command,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// [Mutates] Give this machine an operator key for the auth broker
+    Setup(SetupArgs),
+    /// Connect companies and control what may be written to each
     #[command(subcommand)]
-    Auth(AuthCommand),
-    #[command(subcommand)]
-    Customer(CustomerCommand),
+    Company(CompanyCommand),
+    /// Plan, review and execute estimates and invoices
     #[command(subcommand)]
     Document(DocumentCommand),
 }
 
+#[derive(Debug, Args)]
+#[command(after_help = "\
+The key stays in the platform secret store. Only its SHA-256 fingerprint is printed. \
+Running setup again keeps the key and prints the fingerprint again.
+
+Examples:
+  qbo setup --broker-url https://qbo-auth.mojility.ca
+  qbo setup --rotate")]
+pub struct SetupArgs {
+    /// HTTPS address of the auth broker. Needed the first time only
+    #[arg(long, value_name = "URL")]
+    pub broker_url: Option<String>,
+    /// Replace the operator key. The broker refuses this machine until the new
+    /// fingerprint is deployed
+    #[arg(long)]
+    pub rotate: bool,
+}
+
 #[derive(Debug, Subcommand)]
-pub enum AuthCommand {
-    /// Connect this CLI to a QuickBooks Online company.
-    Login(LoginArgs),
-    /// Show local auth/configuration state.
-    Status,
-    /// Revoke Intuit authorization, then remove local credentials.
-    Disconnect,
-    /// Remove local auth/configuration state without revocation.
-    Logout,
+#[command(after_help = "\
+Examples:
+  qbo company connect acme-sandbox --environment sandbox
+  qbo company invite acme --environment production
+  qbo company connect acme
+  qbo company allow acme-sandbox create-estimate --apply")]
+pub enum CompanyCommand {
+    /// [Mutates] Connect a company here, or collect an invitation the client approved
+    #[command(after_help = "\
+With an invitation pending for NAME, this asks the broker once and stores the connection if \
+the client has approved. Otherwise it opens Intuit's page and waits, and needs --environment.
+
+Examples:
+  qbo company connect acme-sandbox --environment sandbox
+  qbo company connect acme")]
+    Connect {
+        /// Short name for the company: lower-case letters, digits and hyphens
+        name: Alias,
+        /// Which kind of company to connect
+        #[arg(long, value_enum)]
+        environment: Option<QboEnvironment>,
+        /// Print Intuit's address without opening a browser
+        #[arg(long)]
+        no_open_browser: bool,
+    },
+    /// [Mutates] Create a link that a client uses to approve the connection
+    #[command(after_help = "\
+The link works for 7 days. Send it yourself; this command contacts nobody. While a link is \
+pending, this prints the same one again.
+
+Example:
+  qbo company invite acme --environment production")]
+    Invite {
+        /// Short name for the company: lower-case letters, digits and hyphens
+        name: Alias,
+        /// Which kind of company the client will connect
+        #[arg(long, value_enum)]
+        environment: QboEnvironment,
+    },
+    /// List companies with their environment, access and status, without using the network
+    #[command(after_help = "Examples:\n  qbo company list\n  qbo company list --json")]
+    List {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one company, including its details in QuickBooks
+    #[command(after_help = "Example:\n  qbo company show acme")]
+    Show {
+        /// The company, as named by `qbo company list`
+        name: Alias,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// [Mutates with --apply] Revoke Intuit's authorization, then forget the company
+    #[command(after_help = "\
+The credentials stay on this machine unless the revocation is confirmed.
+
+Example:
+  qbo company disconnect acme --apply")]
+    Disconnect {
+        /// The company, as named by `qbo company list`
+        name: Alias,
+        /// Revoke and remove, instead of showing what would happen
+        #[arg(long)]
+        apply: bool,
+    },
+    /// [Mutates with --apply] Forget a company or invitation here, without revoking access
+    #[command(after_help = "\
+Intuit's authorization stays in place. Use `disconnect` to end it.
+
+Example:
+  qbo company remove acme --apply")]
+    Remove {
+        /// The company, as named by `qbo company list`
+        name: Alias,
+        /// Remove, instead of showing what would happen
+        #[arg(long)]
+        apply: bool,
+    },
+    /// [Mutates with --apply] Let one or more kinds of write be made to a sandbox company
+    #[command(after_help = "\
+With --apply, a person must type the company's name at a terminal. No flag skips that: an AI \
+agent uses this tool, and it must not be able to widen its own permission. Production writes \
+stay disabled in this release.
+
+Example:
+  qbo company allow acme-sandbox create-estimate send-estimate --apply")]
+    Allow(GrantArgs),
+    /// [Mutates with --apply] Take back kinds of write
+    #[command(after_help = "Example:\n  qbo company disallow acme-sandbox send-estimate --apply")]
+    Disallow(GrantArgs),
 }
 
 #[derive(Debug, Args)]
-pub struct LoginArgs {
-    #[arg(long, env = "QBO_AUTH_BROKER_URL")]
-    pub broker_url: String,
-    #[arg(long, value_enum, default_value_t = QboEnvironment::Sandbox)]
-    pub environment: QboEnvironment,
-    #[arg(long = "no-open-browser")]
-    pub no_open_browser: bool,
+pub struct GrantArgs {
+    /// The company, as named by `qbo company list`
+    pub name: Alias,
+    /// One or more kinds of write
+    #[arg(value_enum, required = true, value_name = "KIND")]
+    pub kinds: Vec<Grant>,
+    /// Make the change, instead of showing it
+    #[arg(long)]
+    pub apply: bool,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum CustomerCommand {
-    /// List customers from QuickBooks Online.
-    List(CustomerListArgs),
-}
+#[command(after_help = "\
+Planning only reads. Creating and sending are separate proposals, each executed by its own \
+digest, and only in a sandbox company in this release.
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
-pub enum OutputFormat {
-    Table,
-    Json,
-}
-
-#[derive(Debug, Args)]
-pub struct CustomerListArgs {
-    /// Maximum number of customers to fetch per page.
-    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
-    pub limit: u16,
-    /// Fetch all pages, up to QBO's available results.
-    #[arg(long)]
-    pub all: bool,
-    /// Match display names with a QBO LIKE query.
-    #[arg(long)]
-    pub name: Option<String>,
-    /// Include inactive customers.
-    #[arg(long)]
-    pub include_inactive: bool,
-    /// Output format.
-    #[arg(long, value_enum, default_value_t = OutputFormat::Table)]
-    pub format: OutputFormat,
-}
-
-#[derive(Debug, Subcommand)]
+Examples:
+  qbo document plan estimate service.json --company acme-sandbox
+  qbo document execute DIGEST
+  qbo document execute DIGEST --company acme-sandbox --apply
+  qbo document plan-send estimate 145 --recipient ap@example.com --company acme-sandbox")]
 pub enum DocumentCommand {
-    /// Read companyinfo, preferences, customer, item, taxcode, taxrate, term, estimate or invoice.
-    Lookup { entity: String, id: String },
-    /// Prepare a typed sale JSON file; performs reads only and prints an exact proposal.
+    /// Prepare a new estimate or invoice from a JSON file and save the proposal
+    #[command(after_help = "Example:\n  qbo document plan estimate service.json")]
     Plan {
         #[arg(value_enum)]
-        kind: crate::qbo::sales::Kind,
-        file: std::path::PathBuf,
+        kind: Kind,
+        /// The sale, in the format that the documentation describes
+        file: PathBuf,
     },
-    /// Review current remote content and recipient for a separate sending operation.
+    /// Prepare the sending of a document that this tool created
+    #[command(
+        after_help = "Example:\n  qbo document plan-send estimate 145 --recipient ap@example.com"
+    )]
     PlanSend {
         #[arg(value_enum)]
-        kind: crate::qbo::sales::Kind,
+        kind: Kind,
+        /// QuickBooks ID of the document
         id: String,
-        #[arg(long)]
+        /// The one address that QuickBooks will email
+        #[arg(long, value_name = "EMAIL")]
         recipient: String,
     },
-    /// Display a saved proposal and execution record, without HTTP.
-    Review { digest: String },
-    /// Explicitly approve this exact reviewed digest; does not execute it.
-    Approve { digest: String },
-    /// Execute one approved sandbox operation after read-only preflight.
-    Execute { digest: String },
-    /// Resolve an unknown outcome by reading one document; never retries a write.
-    Reconcile {
+    /// [Mutates with --apply] Show a saved proposal, or execute exactly that proposal
+    #[command(after_help = "\
+Without --apply this shows the whole proposal and what has happened to it, and sends nothing. \
+With --apply it needs --company on the command line and a permission from `qbo company allow`.
+
+Examples:
+  qbo document execute DIGEST
+  qbo document execute DIGEST --company acme-sandbox --apply")]
+    Execute {
+        /// The proposal's digest, as `plan` printed it
         digest: String,
-        /// QuickBooks ID of the document found during manual reconciliation.
+        /// Create or send the document in QuickBooks
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Record an unknown outcome by reading one document; never repeats a write
+    #[command(after_help = "Example:\n  qbo document reconcile DIGEST --id 145")]
+    Reconcile {
+        /// The proposal's digest, as `plan` printed it
+        digest: String,
+        /// QuickBooks ID of the document that you found
         #[arg(long)]
         id: String,
     },
@@ -110,32 +234,42 @@ pub enum DocumentCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
-    fn document_review_approval_creation_and_sending_are_distinct_commands() {
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn commands_that_could_surprise_are_not_accepted() {
         for args in [
-            vec!["qbo", "document", "plan", "estimate", "service.json"],
-            vec!["qbo", "document", "plan", "invoice", "service.json"],
-            vec![
-                "qbo",
-                "document",
-                "plan-send",
-                "invoice",
-                "90",
-                "--recipient",
-                "owner@example.invalid",
-            ],
-            vec!["qbo", "document", "review", "digest"],
-            vec!["qbo", "document", "approve", "digest"],
-            vec!["qbo", "document", "execute", "digest"],
-            vec!["qbo", "document", "reconcile", "digest", "--id", "90"],
+            "qbo document execute digest --yes",
+            "qbo document approve digest",
+            "qbo document plan-send invoice 90",
+            "qbo document reconcile digest",
+            "qbo company allow acme",
+            "qbo company allow acme create-estimate --yes",
+            "qbo company allow acme everything",
+            "qbo company invite acme",
+            "qbo company connect Acme --environment sandbox",
+            "qbo auth login",
         ] {
-            assert!(Cli::try_parse_from(args).is_ok());
+            assert!(
+                Cli::try_parse_from(args.split(' ')).is_err(),
+                "accepted: {args}"
+            );
         }
-        assert!(Cli::try_parse_from(["qbo", "document", "execute", "digest", "--yes"]).is_err());
-        assert!(Cli::try_parse_from(["qbo", "document", "create", "--payload", "{}"]).is_err());
-        assert!(Cli::try_parse_from(["qbo", "document", "plan-send", "invoice", "90"]).is_err());
-        assert!(Cli::try_parse_from(["qbo", "document", "approve", "digest", "--yes"]).is_err());
-        assert!(Cli::try_parse_from(["qbo", "document", "reconcile", "digest"]).is_err());
+    }
+
+    #[test]
+    fn the_company_can_be_named_before_or_after_the_command() {
+        for args in [
+            "qbo --company acme document execute digest --apply",
+            "qbo document execute digest --apply --company acme",
+        ] {
+            let cli = Cli::try_parse_from(args.split(' ')).unwrap();
+            assert_eq!(cli.company.unwrap().as_str(), "acme");
+        }
     }
 }

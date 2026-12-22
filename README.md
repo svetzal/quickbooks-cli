@@ -48,7 +48,7 @@ listeners, AWS credentials or an Intuit company. Audits require registry
 and advisory database access.
 
 Both Rust consumer tests and Python provider tests verify the same
-[versioned executable contract](contracts/broker-v2.json). CI runs every
+[versioned executable contract](contracts/broker-v3.json). CI runs every
 gate, identifies its contract hash and tested commit, builds docs and checks
 the runtime archive. [Application review](APPLICATION.md) distinguishes
 verified local behavior from required owner and live sandbox checks.

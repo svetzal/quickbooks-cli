@@ -1,3 +1,5 @@
+//! The platform secret store. Nothing here depends on the rest of the CLI, so
+//! `tools/credential-store-lab.sh` can build it alone against a real provider.
 use anyhow::Result;
 use keyring_core::Error;
 
@@ -12,49 +14,32 @@ mod ios;
 use ios::entry;
 
 const SERVICE: &str = "mojility-qbo-cli";
-const CLIENT_SECRET: &str = "client-secret";
-const ACCESS_TOKEN: &str = "access-token";
-const REFRESH_TOKEN: &str = "refresh-token";
-const REALM_ID: &str = "realm-id";
 
-pub fn set_realm_id(value: &str) -> Result<()> {
-    entry(REALM_ID)?.set_password(value)?;
-    Ok(())
+/// Named secrets that never reach a file, an argument or an error message.
+pub trait SecretStore {
+    fn get(&self, account: &str) -> Result<Option<String>>;
+    fn set(&self, account: &str, value: &str) -> Result<()>;
+    /// Succeeds when the entry is already absent.
+    fn delete(&self, account: &str) -> Result<()>;
 }
 
-pub fn get_realm_id() -> Result<Option<String>> {
-    optional(entry(REALM_ID)?.get_password())
-}
+/// macOS or iOS Keychain, or the Secret Service on Linux and BSD.
+pub struct PlatformStore;
 
-pub fn set_access_token(token: &str) -> Result<()> {
-    entry(ACCESS_TOKEN)?.set_password(token)?;
-    Ok(())
-}
-
-pub fn set_refresh_token(token: &str) -> Result<()> {
-    entry(REFRESH_TOKEN)?.set_password(token)?;
-    Ok(())
-}
-
-pub fn get_refresh_token() -> Result<String> {
-    get_password(REFRESH_TOKEN)
-}
-
-pub fn has_refresh_token() -> Result<bool> {
-    Ok(optional(entry(REFRESH_TOKEN)?.get_password())?.is_some())
-}
-
-pub fn delete_all() -> Result<()> {
-    for account in [CLIENT_SECRET, ACCESS_TOKEN, REFRESH_TOKEN, REALM_ID] {
-        optional(entry(account)?.delete_credential())?;
+impl SecretStore for PlatformStore {
+    fn get(&self, account: &str) -> Result<Option<String>> {
+        optional(entry(account)?.get_password())
     }
 
-    Ok(())
-}
+    fn set(&self, account: &str, value: &str) -> Result<()> {
+        entry(account)?.set_password(value)?;
+        Ok(())
+    }
 
-fn get_password(account: &str) -> Result<String> {
-    let password = entry(account)?.get_password()?;
-    Ok(password)
+    fn delete(&self, account: &str) -> Result<()> {
+        optional(entry(account)?.delete_credential())?;
+        Ok(())
+    }
 }
 
 fn optional<T>(result: std::result::Result<T, impl Into<anyhow::Error>>) -> Result<Option<T>> {
@@ -85,4 +70,76 @@ fn entry(account: &str) -> Result<keyring_core::Entry> {
     // The legacy fallback only held a password for the lifetime of each entry.
     let store: Arc<keyring_core::CredentialStore> = keyring_core::mock::Store::new()?;
     Ok(keyring_core::Entry::new_in_store(&store, SERVICE, account)?)
+}
+
+/// The names that `contracts/credential-store-v2.rs` calls. The same contract
+/// runs against an older release, whose public functions these were, so entry
+/// selection stays comparable although company entries are named differently.
+#[cfg(any(
+    credential_lab,
+    all(
+        test,
+        any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")
+    )
+))]
+mod contract_names {
+    use super::{PlatformStore, Result, SecretStore};
+
+    const REALM_ID: &str = "realm-id";
+
+    pub fn get_realm_id() -> Result<Option<String>> {
+        PlatformStore.get(REALM_ID)
+    }
+
+    pub fn set_realm_id(value: &str) -> Result<()> {
+        PlatformStore.set(REALM_ID, value)
+    }
+
+    pub fn delete_all() -> Result<()> {
+        PlatformStore.delete(REALM_ID)
+    }
+}
+#[cfg(any(
+    credential_lab,
+    all(
+        test,
+        any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")
+    )
+))]
+pub use contract_names::{delete_all, get_realm_id, set_realm_id};
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::{
+        cell::{Cell, RefCell},
+        collections::BTreeMap,
+    };
+
+    #[derive(Default)]
+    pub struct FakeSecrets {
+        pub entries: RefCell<BTreeMap<String, String>>,
+        pub refuse_writes: Cell<bool>,
+        pub refuse_deletes: Cell<bool>,
+    }
+
+    impl SecretStore for FakeSecrets {
+        fn get(&self, account: &str) -> Result<Option<String>> {
+            Ok(self.entries.borrow().get(account).cloned())
+        }
+
+        fn set(&self, account: &str, value: &str) -> Result<()> {
+            anyhow::ensure!(!self.refuse_writes.get(), "secret store locked");
+            self.entries
+                .borrow_mut()
+                .insert(account.to_owned(), value.to_owned());
+            Ok(())
+        }
+
+        fn delete(&self, account: &str) -> Result<()> {
+            anyhow::ensure!(!self.refuse_deletes.get(), "secret store locked");
+            self.entries.borrow_mut().remove(account);
+            Ok(())
+        }
+    }
 }

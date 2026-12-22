@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0"
-clap = { version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.5", features = ["derive"] }
 comfy-table = "8.0.1"
 dirs = "7.0"
 keyring-core = "1.1"
@@ -27,3 +27,7 @@ security-framework = "3.7"
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
 dbus-secret-service = { version = "4.2", default-features = false }
+
+[lints.rust]
+# Set only by tools/credential-store-lab.sh, which builds src/secrets.rs in another crate.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(credential_lab)"] }

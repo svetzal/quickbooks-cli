@@ -1,4 +1,14 @@
-use super::*;
+use super::{journal::tests::FakeRecords, *};
+use crate::{
+    clock::tests::FakeClock,
+    company::{select::Named, tests::alias},
+    http::{Pending, Reply, Transport},
+    qbo::{
+        api::{Endpoint, tests::FakeTokens},
+        permit::{Target, WritePermit},
+    },
+};
+use clap::ValueEnum;
 use reqwest::{Request, StatusCode};
 use std::cell::{Cell, RefCell};
 
@@ -6,17 +16,19 @@ fn contract() -> Value {
     serde_json::from_str(include_str!("../../../contracts/qbo-sales-v1.json")).unwrap()
 }
 /// Every response and expected request is derived from the versioned consumer contract.
-struct ContractTransport {
+pub struct ContractTransport {
     fixture: Value,
-    requests: RefCell<Vec<Request>>,
-    fail_post: Cell<bool>,
+    pub requests: RefCell<Vec<Request>>,
+    pub fail_post: Cell<bool>,
     post_status: Cell<u16>,
     malformed_post: Cell<bool>,
     fail_read: Cell<bool>,
     hold_post: Cell<bool>,
+    clock: FakeClock,
+    tokens: FakeTokens,
 }
 impl ContractTransport {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             fixture: contract(),
             requests: RefCell::default(),
@@ -25,25 +37,56 @@ impl ContractTransport {
             malformed_post: Cell::new(false),
             fail_read: Cell::new(false),
             hold_post: Cell::new(false),
+            clock: FakeClock::at(0),
+            tokens: FakeTokens::new(&["in-process-placeholder"]),
         }
     }
-    fn writes(&self) -> usize {
+    pub fn writes(&self) -> usize {
         self.requests
             .borrow()
             .iter()
             .filter(|r| r.method() == "POST")
             .count()
     }
-    fn sales(&self) -> Sales<'_, Self> {
-        Sales {
+    fn endpoint<'a>(&'a self, environment: QboEnvironment, realm: &'a str) -> Endpoint<'a> {
+        Endpoint {
             transport: self,
-            builder: http::client().unwrap(),
-            environment: QboEnvironment::Sandbox,
-            realm: "123",
-            token: "in-process-placeholder",
+            clock: &self.clock,
+            tokens: &self.tokens,
+            environment,
+            realm,
         }
     }
-    fn sale(&self, kind: Kind) -> Sale {
+    fn sales(&self) -> Sales<'_> {
+        Sales::new(Reader::new(self.endpoint(QboEnvironment::Sandbox, "123")))
+    }
+    /// Runs the whole path of `document execute --apply` for a company that
+    /// allows every kind of write.
+    async fn execute(&self, proposal: &Proposal, journal: &Journal<'_>) -> Result<Value> {
+        self.execute_in(QboEnvironment::Sandbox, "123", proposal, journal)
+            .await
+    }
+    async fn execute_in(
+        &self,
+        environment: QboEnvironment,
+        realm: &str,
+        proposal: &Proposal,
+        journal: &Journal<'_>,
+    ) -> Result<Value> {
+        let permit = WritePermit::check(
+            proposal,
+            Target {
+                alias: &alias("acme"),
+                named: Named::Flag,
+                environment,
+                realm,
+                grants: &Grant::value_variants().iter().copied().collect(),
+            },
+        )?;
+        let writer = Writer::new(self.endpoint(environment, realm), &permit)?;
+        execute(&writer, journal).await
+    }
+    pub fn sale(&self, kind: Kind) -> Sale {
         let mut sale = self.fixture["sale"].clone();
         if kind == Kind::Invoice {
             sale["due_date"] = json!("2026-11-18");
@@ -53,7 +96,12 @@ impl ContractTransport {
     }
 }
 impl Transport for ContractTransport {
-    async fn send(&self, request: Request) -> Result<http::Reply> {
+    fn send(&self, request: Request) -> Pending<'_, Result<Reply>> {
+        Box::pin(self.answer(request))
+    }
+}
+impl ContractTransport {
+    async fn answer(&self, request: Request) -> Result<Reply> {
         assert_eq!(
             request.url().host_str(),
             Some("sandbox-quickbooks.api.intuit.com")
@@ -147,7 +195,8 @@ impl Transport for ContractTransport {
         }
         if !post && self.fail_read.get() {
             let error = &self.fixture["errors"][0];
-            return Ok(http::Reply {
+            return Ok(Reply {
+                intuit_tid: None,
                 status: StatusCode::from_u16(error["status"].as_u64().unwrap() as u16).unwrap(),
                 body: serde_json::to_vec(&error["body"]).unwrap(),
             });
@@ -163,7 +212,8 @@ impl Transport for ContractTransport {
         } else {
             body
         };
-        Ok(http::Reply {
+        Ok(Reply {
+            intuit_tid: None,
             status: StatusCode::from_u16(if post { self.post_status.get() } else { 200 }).unwrap(),
             body: if post && self.malformed_post.get() {
                 b"invalid".to_vec()
@@ -173,69 +223,39 @@ impl Transport for ContractTransport {
         })
     }
 }
-struct TestJournal {
-    journal: Journal,
-}
-impl TestJournal {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("qbo-sales-test-{}", uuid::Uuid::new_v4()));
-        Self {
-            journal: Journal::open(&path).unwrap(),
-        }
-    }
-    fn approved(&self, p: &Proposal) -> String {
-        let digest = self.journal.save(p).unwrap();
-        self.journal
-            .approve(&digest, QboEnvironment::Sandbox, "123")
-            .unwrap();
-        digest
-    }
-}
-impl Drop for TestJournal {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.journal.root).unwrap();
-    }
-}
-
 #[tokio::test]
 async fn contract_preparation_and_create_are_separate_for_both_kinds() {
     for kind in [Kind::Estimate, Kind::Invoice] {
         let fake = ContractTransport::new();
         let sales = fake.sales();
-        let local = TestJournal::new();
+        let records = FakeRecords::default();
+        let journal = Journal::new(&records);
         let p = sales.prepare(kind, fake.sale(kind)).await.unwrap();
         assert_eq!(fake.writes(), 0);
         assert_eq!(p.payload, fake.fixture["create"][kind.path()]["body"]);
         assert_eq!(p.review["subtotal"], "200.10");
         assert_eq!(p.review["estimated_tax"], "10.01");
         assert_eq!(p.review["estimated_total"], "210.11");
-        assert!(sales.execute(&p, &local.journal).await.is_err());
-        assert_eq!(fake.writes(), 0);
-        let digest = local.approved(&p);
-        let remote = sales.execute(&p, &local.journal).await.unwrap();
+        let digest = journal.save(&p).unwrap();
+        let remote = fake.execute(&p, &journal).await.unwrap();
         assert_eq!(fake.writes(), 1);
-        assert_eq!(sales.execute(&p, &local.journal).await.unwrap(), remote);
+        assert_eq!(fake.execute(&p, &journal).await.unwrap(), remote);
         assert_eq!(fake.writes(), 1);
-        assert!(
-            local
-                .journal
-                .inspect(&digest)
-                .unwrap()
-                .contains("requestid")
-        );
-        assert_eq!(local.journal.load(&digest).unwrap(), p);
+        assert!(journal.describe(&digest).unwrap().contains("requestid"));
+        assert_eq!(journal.load(&digest).unwrap(), p);
     }
 }
 #[tokio::test]
 async fn mismatched_binding_tampering_and_old_versions_never_write() {
     let fake = ContractTransport::new();
     let sales = fake.sales();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let p = sales
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    local.approved(&p);
+    journal.save(&p).unwrap();
     for field in [
         "realm",
         "environment",
@@ -254,25 +274,28 @@ async fn mismatched_binding_tampering_and_old_versions_never_write() {
             _ => json!("update"),
         };
         let changed: Proposal = serde_json::from_value(v).unwrap();
-        assert!(sales.execute(&changed, &local.journal).await.is_err());
+        assert!(fake.execute(&changed, &journal).await.is_err());
     }
-    let mut production = fake.sales();
-    production.environment = QboEnvironment::Production;
-    assert!(production.execute(&p, &local.journal).await.is_err());
+    assert!(
+        fake.execute_in(QboEnvironment::Production, "123", &p, &journal)
+            .await
+            .is_err()
+    );
     assert_eq!(fake.writes(), 0);
 }
 #[tokio::test]
 async fn reference_drift_and_unsupported_cases_fail_preflight() {
     let mut fake = ContractTransport::new();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let p = fake
         .sales()
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    local.approved(&p);
+    journal.save(&p).unwrap();
     fake.fixture["reads"]["customer/10"]["Customer"]["DisplayName"] = json!("Changed");
-    assert!(fake.sales().execute(&p, &local.journal).await.is_err());
+    assert!(fake.execute(&p, &journal).await.is_err());
     assert_eq!(fake.writes(), 0);
     for (path, key, value) in [
         ("companyinfo/123", "Country", json!("US")),
@@ -310,12 +333,13 @@ async fn ambiguous_create_never_retries_and_errors_remain_unknown() {
     for mode in 0..7 {
         let fake = ContractTransport::new();
         let sales = fake.sales();
-        let local = TestJournal::new();
+        let records = FakeRecords::default();
+        let journal = Journal::new(&records);
         let p = sales
             .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
             .await
             .unwrap();
-        let digest = local.approved(&p);
+        let digest = journal.save(&p).unwrap();
         match mode {
             0 => fake.fail_post.set(true),
             1 => fake.malformed_post.set(true),
@@ -324,28 +348,28 @@ async fn ambiguous_create_never_retries_and_errors_remain_unknown() {
             4 => fake.post_status.set(429),
             5 => fake.post_status.set(500),
             _ => {
-                local
-                    .journal
-                    .claim(&digest, &p, "exclusive-concurrent-claim")
+                journal
+                    .claim(&p, &digest, "exclusive-concurrent-claim")
                     .unwrap();
             }
         }
-        assert!(sales.execute(&p, &local.journal).await.is_err());
-        assert!(sales.execute(&p, &local.journal).await.is_err());
+        assert!(fake.execute(&p, &journal).await.is_err());
+        assert!(fake.execute(&p, &journal).await.is_err());
         assert_eq!(fake.writes(), if mode == 6 { 0 } else { 1 });
-        assert!(local.journal.inspect(&digest).unwrap().contains("unknown"));
+        assert!(journal.describe(&digest).unwrap().contains("UNKNOWN"));
     }
 }
 #[tokio::test]
-async fn sending_requires_independent_review_and_never_repeats() {
+async fn sending_is_a_proposal_of_its_own_and_never_repeats() {
     for kind in [Kind::Estimate, Kind::Invoice] {
         for fail in [false, true] {
             let fake = ContractTransport::new();
             let sales = fake.sales();
-            let local = TestJournal::new();
+            let records = FakeRecords::default();
+            let journal = Journal::new(&records);
             let p = sales.prepare(kind, fake.sale(kind)).await.unwrap();
-            local.approved(&p);
-            sales.execute(&p, &local.journal).await.unwrap();
+            journal.save(&p).unwrap();
+            fake.execute(&p, &journal).await.unwrap();
             assert_eq!(fake.writes(), 1);
             let send = sales
                 .prepare_send(kind, "90", "owner@example.invalid")
@@ -353,22 +377,20 @@ async fn sending_requires_independent_review_and_never_repeats() {
                 .unwrap();
             assert_eq!(send.review["document"]["SyncToken"], "0");
             assert_ne!(send.digest().unwrap(), p.digest().unwrap());
-            assert!(sales.execute(&send, &local.journal).await.is_err());
-            assert_eq!(fake.writes(), 1);
-            local.approved(&send);
+            journal.save(&send).unwrap();
             fake.fail_post.set(fail);
-            let result = sales.execute(&send, &local.journal).await;
+            let result = fake.execute(&send, &journal).await;
             assert_eq!(result.is_err(), fail);
             assert_eq!(fake.writes(), 2);
-            assert_eq!(sales.execute(&send, &local.journal).await.is_err(), fail);
+            assert_eq!(fake.execute(&send, &journal).await.is_err(), fail);
             assert_eq!(fake.writes(), 2);
             if fail {
                 let changed = sales
                     .prepare_send(kind, "90", "different@example.invalid")
                     .await
                     .unwrap();
-                local.approved(&changed);
-                assert!(sales.execute(&changed, &local.journal).await.is_err());
+                journal.save(&changed).unwrap();
+                assert!(fake.execute(&changed, &journal).await.is_err());
                 assert_eq!(fake.writes(), 2);
             }
         }
@@ -377,39 +399,35 @@ async fn sending_requires_independent_review_and_never_repeats() {
 #[tokio::test]
 async fn changed_remote_document_or_recipient_invalidates_send_review() {
     let mut fake = ContractTransport::new();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let p = fake
         .sales()
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    local.approved(&p);
-    fake.sales().execute(&p, &local.journal).await.unwrap();
+    journal.save(&p).unwrap();
+    fake.execute(&p, &journal).await.unwrap();
     let send = fake
         .sales()
         .prepare_send(Kind::Estimate, "90", "owner@example.invalid")
         .await
         .unwrap();
-    local.approved(&send);
+    journal.save(&send).unwrap();
     fake.fixture["create"]["estimate"]["response"]["Estimate"]["SyncToken"] = json!("1");
-    assert!(fake.sales().execute(&send, &local.journal).await.is_err());
+    assert!(fake.execute(&send, &journal).await.is_err());
     assert_eq!(fake.writes(), 1);
     let changed = fake
         .sales()
         .prepare_send(Kind::Estimate, "90", "owner@example.invalid")
         .await
         .unwrap();
-    local.approved(&changed);
-    assert!(
-        fake.sales()
-            .execute(&changed, &local.journal)
-            .await
-            .is_err()
-    );
+    journal.save(&changed).unwrap();
+    assert!(fake.execute(&changed, &journal).await.is_err());
     assert_eq!(fake.writes(), 1);
 }
 #[test]
-fn decimals_dates_input_and_journal_permissions() {
+fn decimals_dates_and_input_are_strict() {
     assert_eq!(cents("0.10").unwrap(), 10);
     assert_eq!(money(cents("123.45").unwrap()), "123.45");
     for n in ["-1", "NaN", "1.001", "1e2", "1.2.3", "9999999999"] {
@@ -422,45 +440,28 @@ fn decimals_dates_input_and_journal_permissions() {
         "2026-01-00",
         "ééééé",
     ] {
-        assert!(date(d).is_err());
+        assert!(date::check(d).is_err());
     }
-    assert!(date("2024-02-29").is_ok());
+    assert!(date::check("2024-02-29").is_ok());
     let mut input = contract()["sale"].clone();
     input["EmailStatus"] = json!("NeedToSend");
     assert!(serde_json::from_value::<Sale>(input).is_err());
-    let journal = TestJournal::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&journal.journal.root)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-    }
-    assert!(journal.journal.load("../escape").is_err());
 }
 #[tokio::test]
-async fn journal_persists_claims_across_reopening_and_canonical_keys() {
+async fn a_claim_outlives_the_process_and_digests_do_not_depend_on_key_order() {
     let fake = ContractTransport::new();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let sales = fake.sales();
     let p = sales
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    let digest = local.approved(&p);
-    local
-        .journal
-        .claim(&digest, &p, "persistent-request-id")
-        .unwrap();
-    let reopened = Journal::open(&local.journal.root).unwrap();
+    let digest = journal.save(&p).unwrap();
+    journal.claim(&p, &digest, "persistent-request-id").unwrap();
+    let reopened = Journal::new(&records);
     assert!(
-        sales
-            .execute(&reopened.load(&digest).unwrap(), &reopened)
+        fake.execute(&reopened.load(&digest).unwrap(), &reopened)
             .await
             .is_err()
     );
@@ -468,40 +469,30 @@ async fn journal_persists_claims_across_reopening_and_canonical_keys() {
     let bytes = serde_json::to_vec(&p).unwrap();
     let decoded: Proposal = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(decoded.digest().unwrap(), digest);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(local.journal.path(&digest, "attempt").unwrap())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-    }
 }
 
 #[tokio::test]
 async fn failed_read_preflight_never_claims_or_posts() {
     let fake = ContractTransport::new();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let sales = fake.sales();
     let p = sales
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    let digest = local.approved(&p);
+    let digest = journal.save(&p).unwrap();
     fake.fail_read.set(true);
-    let error = sales
-        .execute(&p, &local.journal)
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("lookup rejected"));
-    assert!(!error.contains("reconnect"));
+    let error = fake.execute(&p, &journal).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("no document operation attempted"), "{error}");
+    assert!(error.contains("6000 ValidationFault"), "{error}");
+    assert!(!error.contains("onnect"), "{error}");
     assert_eq!(fake.writes(), 0);
-    assert!(!local.journal.path(&digest, "attempt").unwrap().exists());
+    assert!(matches!(
+        journal.outcome(&digest).unwrap(),
+        Outcome::NotAttempted
+    ));
 }
 
 #[tokio::test]
@@ -566,38 +557,28 @@ async fn compound_multiple_rates_and_foreign_preferences_are_rejected() {
 }
 
 #[tokio::test]
-async fn altered_saved_proposal_and_unsupported_local_version_cannot_be_approved() {
+async fn an_altered_saved_proposal_or_an_old_version_cannot_be_executed() {
     let fake = ContractTransport::new();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let p = fake
         .sales()
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    let digest = local.journal.save(&p).unwrap();
-    assert_eq!(local.journal.save(&p).unwrap(), digest);
+    let digest = journal.save(&p).unwrap();
+    assert_eq!(journal.save(&p).unwrap(), digest);
     let mut changed = p.clone();
     changed.payload["EmailStatus"] = json!("NeedToSend");
-    fs::write(
-        local.journal.path(&digest, "proposal").unwrap(),
+    records.0.borrow_mut().insert(
+        format!("{digest}.proposal"),
         serde_json::to_vec(&changed).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        local
-            .journal
-            .approve(&digest, QboEnvironment::Sandbox, "123")
-            .is_err()
     );
+    assert!(journal.load(&digest).is_err());
     let mut old = p;
     old.version = 0;
-    let old_digest = local.journal.save(&old).unwrap();
-    assert!(
-        local
-            .journal
-            .approve(&old_digest, QboEnvironment::Sandbox, "123")
-            .is_err()
-    );
+    let old = journal.load(&journal.save(&old).unwrap()).unwrap();
+    assert!(fake.execute(&old, &journal).await.is_err());
     assert_eq!(fake.writes(), 0);
 }
 
@@ -605,15 +586,16 @@ async fn altered_saved_proposal_and_unsupported_local_version_cannot_be_approved
 async fn concurrent_execution_is_blocked_while_first_post_is_in_flight() {
     use std::{future::Future, task::Poll};
     let fake = ContractTransport::new();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let sales = fake.sales();
     let p = sales
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    local.approved(&p);
+    journal.save(&p).unwrap();
     fake.hold_post.set(true);
-    let mut first = std::pin::pin!(sales.execute(&p, &local.journal));
+    let mut first = std::pin::pin!(fake.execute(&p, &journal));
     // Drive the first operation exactly to the fake transport's explicit hold.
     // No clock, sleep or scheduler ordering determines this test's outcome.
     std::future::poll_fn(|cx| {
@@ -622,26 +604,27 @@ async fn concurrent_execution_is_blocked_while_first_post_is_in_flight() {
     })
     .await;
     assert_eq!(fake.writes(), 1);
-    assert!(sales.execute(&p, &local.journal).await.is_err());
+    assert!(fake.execute(&p, &journal).await.is_err());
     assert_eq!(fake.writes(), 1);
     fake.hold_post.set(false);
     first.await.unwrap();
-    assert!(sales.execute(&p, &local.journal).await.is_ok());
+    assert!(fake.execute(&p, &journal).await.is_ok());
     assert_eq!(fake.writes(), 1);
 }
 
 #[tokio::test]
 async fn new_reference_review_cannot_bypass_an_ambiguous_identical_payload() {
     let mut fake = ContractTransport::new();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let p = fake
         .sales()
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    local.approved(&p);
+    journal.save(&p).unwrap();
     fake.fail_post.set(true);
-    assert!(fake.sales().execute(&p, &local.journal).await.is_err());
+    assert!(fake.execute(&p, &journal).await.is_err());
     fake.fixture["reads"]["customer/10"]["Customer"]["DisplayName"] = json!("Changed display name");
     let revised = fake
         .sales()
@@ -650,94 +633,81 @@ async fn new_reference_review_cannot_bypass_an_ambiguous_identical_payload() {
         .unwrap();
     assert_eq!(revised.payload, p.payload);
     assert_ne!(revised.digest().unwrap(), p.digest().unwrap());
-    local.approved(&revised);
-    assert!(
-        fake.sales()
-            .execute(&revised, &local.journal)
-            .await
-            .is_err()
-    );
+    journal.save(&revised).unwrap();
+    assert!(fake.execute(&revised, &journal).await.is_err());
     assert_eq!(fake.writes(), 1);
 }
 
 #[tokio::test]
-async fn approval_is_bound_to_the_active_sandbox_company_and_exact_proposal() {
+async fn execution_is_bound_to_the_sandbox_company_of_the_proposal() {
     let fake = ContractTransport::new();
-    let local = TestJournal::new();
-    let sales = fake.sales();
-    let estimate = sales
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
+    let p = fake
+        .sales()
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    let invoice = sales
-        .prepare(Kind::Invoice, fake.sale(Kind::Invoice))
-        .await
-        .unwrap();
-    let prepared_reads = fake.requests.borrow().len();
-    let e = local.journal.save(&estimate).unwrap();
-    let i = local.journal.save(&invoice).unwrap();
+    let digest = journal.save(&p).unwrap();
+    let reads = fake.requests.borrow().len();
     for (environment, realm) in [
         (QboEnvironment::Production, "123"),
+        (QboEnvironment::Production, "456"),
         (QboEnvironment::Sandbox, "456"),
     ] {
-        assert!(local.journal.approve(&e, environment, realm).is_err());
+        assert!(
+            fake.execute_in(environment, realm, &p, &journal)
+                .await
+                .is_err()
+        );
+        // A permit for one company does not open a writer on another.
+        let grants = Grant::value_variants().iter().copied().collect();
+        let name = alias("acme");
+        let permit = WritePermit::check(
+            &p,
+            Target {
+                alias: &name,
+                named: Named::Flag,
+                environment: QboEnvironment::Sandbox,
+                realm: "123",
+                grants: &grants,
+            },
+        )
+        .unwrap();
+        assert!(Writer::new(fake.endpoint(environment, realm), &permit).is_err());
     }
-    assert!(!local.journal.path(&e, "approval").unwrap().exists());
-    local
-        .journal
-        .approve(&e, QboEnvironment::Sandbox, "123")
-        .unwrap();
-    // Re-approving the same reviewed digest is harmless and idempotent.
-    local
-        .journal
-        .approve(&e, QboEnvironment::Sandbox, "123")
-        .unwrap();
-    // An approval record cannot be transplanted onto a different proposal.
-    fs::copy(
-        local.journal.path(&e, "approval").unwrap(),
-        local.journal.path(&i, "approval").unwrap(),
-    )
-    .unwrap();
-    assert!(sales.execute(&invoice, &local.journal).await.is_err());
-    // A legacy digest-only record is not an approval of kind, environment and company.
-    fs::write(local.journal.path(&i, "approval").unwrap(), i.as_bytes()).unwrap();
-    assert!(sales.execute(&invoice, &local.journal).await.is_err());
-    assert_eq!(fake.writes(), 0);
-    let mut other_company = fake.sales();
-    other_company.realm = "456";
-    assert!(
-        other_company
-            .execute(&estimate, &local.journal)
-            .await
-            .is_err()
-    );
     assert_eq!(
         fake.requests.borrow().len(),
-        prepared_reads,
-        "rejected approvals and executions send no request"
+        reads,
+        "a refused execution sends no request"
     );
-    sales.execute(&estimate, &local.journal).await.unwrap();
+    assert!(matches!(
+        journal.outcome(&digest).unwrap(),
+        Outcome::NotAttempted
+    ));
+    fake.execute(&p, &journal).await.unwrap();
     assert_eq!(fake.writes(), 1);
 }
 
 #[tokio::test]
 async fn reconcile_records_a_matching_created_document_using_reads_only() {
     let fake = ContractTransport::new();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let sales = fake.sales();
     let p = sales
         .prepare(Kind::Invoice, fake.sale(Kind::Invoice))
         .await
         .unwrap();
-    let digest = local.approved(&p);
-    assert!(sales.reconcile(&p, &local.journal, "90").await.is_err());
+    let digest = journal.save(&p).unwrap();
+    assert!(sales.reconcile(&p, &journal, "90").await.is_err());
     assert_eq!(fake.writes(), 0);
     fake.fail_post.set(true);
-    assert!(sales.execute(&p, &local.journal).await.is_err());
+    assert!(fake.execute(&p, &journal).await.is_err());
     assert_eq!(fake.writes(), 1);
     fake.fail_post.set(false);
     let before = fake.requests.borrow().len();
-    let document = sales.reconcile(&p, &local.journal, "90").await.unwrap();
+    let document = sales.reconcile(&p, &journal, "90").await.unwrap();
     assert_eq!(document["Id"], "90");
     assert_eq!(fake.writes(), 1);
     {
@@ -747,40 +717,32 @@ async fn reconcile_records_a_matching_created_document_using_reads_only() {
         assert_eq!(reads[0].url().path(), "/v3/company/123/invoice/90");
     }
     // Confirmed replay and the separate send flow now work without another create.
-    assert_eq!(sales.execute(&p, &local.journal).await.unwrap(), document);
-    assert_eq!(
-        sales.reconcile(&p, &local.journal, "90").await.unwrap(),
-        document
-    );
+    assert_eq!(fake.execute(&p, &journal).await.unwrap(), document);
+    assert_eq!(sales.reconcile(&p, &journal, "90").await.unwrap(), document);
     let send = sales
         .prepare_send(Kind::Invoice, "90", "owner@example.invalid")
         .await
         .unwrap();
-    local.approved(&send);
-    sales.execute(&send, &local.journal).await.unwrap();
+    journal.save(&send).unwrap();
+    fake.execute(&send, &journal).await.unwrap();
     assert_eq!(fake.writes(), 2);
-    assert!(
-        local
-            .journal
-            .inspect(&digest)
-            .unwrap()
-            .contains("confirmed")
-    );
+    assert!(journal.describe(&digest).unwrap().contains("confirmed"));
 }
 
 #[tokio::test]
 async fn reconcile_rejects_mismatches_and_leaves_the_outcome_unknown() {
     for change in 0..4 {
         let mut fake = ContractTransport::new();
-        let local = TestJournal::new();
+        let records = FakeRecords::default();
+        let journal = Journal::new(&records);
         let p = fake
             .sales()
             .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
             .await
             .unwrap();
-        let digest = local.approved(&p);
+        let digest = journal.save(&p).unwrap();
         fake.fail_post.set(true);
-        assert!(fake.sales().execute(&p, &local.journal).await.is_err());
+        assert!(fake.execute(&p, &journal).await.is_err());
         fake.fail_post.set(false);
         let remote = &mut fake.fixture["create"]["estimate"]["response"]["Estimate"];
         match change {
@@ -792,93 +754,77 @@ async fn reconcile_rejects_mismatches_and_leaves_the_outcome_unknown() {
             ),
         }
         let sales = fake.sales();
-        assert!(sales.reconcile(&p, &local.journal, "90").await.is_err());
+        assert!(sales.reconcile(&p, &journal, "90").await.is_err());
         assert!(matches!(
-            local.journal.outcome(&digest).unwrap(),
+            journal.outcome(&digest).unwrap(),
             Outcome::Unknown
         ));
-        assert!(sales.execute(&p, &local.journal).await.is_err());
+        assert!(fake.execute(&p, &journal).await.is_err());
         assert_eq!(fake.writes(), 1);
     }
     let fake = ContractTransport::new();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let p = fake
         .sales()
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    local.approved(&p);
-    let mut wrong = fake.sales();
-    wrong.realm = "456";
+    journal.save(&p).unwrap();
+    let wrong = Sales::new(Reader::new(fake.endpoint(QboEnvironment::Sandbox, "456")));
     let before = fake.requests.borrow().len();
-    assert!(wrong.reconcile(&p, &local.journal, "90").await.is_err());
+    assert!(wrong.reconcile(&p, &journal, "90").await.is_err());
     assert_eq!(fake.requests.borrow().len(), before);
 }
 
 #[tokio::test]
 async fn ambiguous_send_reconciles_only_when_quickbooks_reports_it_sent() {
     let mut fake = ContractTransport::new();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let p = fake
         .sales()
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    local.approved(&p);
-    fake.sales().execute(&p, &local.journal).await.unwrap();
+    journal.save(&p).unwrap();
+    fake.execute(&p, &journal).await.unwrap();
     let send = fake
         .sales()
         .prepare_send(Kind::Estimate, "90", "owner@example.invalid")
         .await
         .unwrap();
-    let digest = local.approved(&send);
+    let digest = journal.save(&send).unwrap();
     fake.fail_post.set(true);
-    assert!(fake.sales().execute(&send, &local.journal).await.is_err());
+    assert!(fake.execute(&send, &journal).await.is_err());
     fake.fail_post.set(false);
     assert_eq!(fake.writes(), 2);
     // Still NotSet remotely: unknown stays unknown and nothing is resent.
-    assert!(
-        fake.sales()
-            .reconcile(&send, &local.journal, "90")
-            .await
-            .is_err()
-    );
+    assert!(fake.sales().reconcile(&send, &journal, "90").await.is_err());
     let before = fake.requests.borrow().len();
-    assert!(
-        fake.sales()
-            .reconcile(&send, &local.journal, "91")
-            .await
-            .is_err()
-    );
+    assert!(fake.sales().reconcile(&send, &journal, "91").await.is_err());
     assert_eq!(fake.requests.borrow().len(), before);
-    assert!(fake.sales().execute(&send, &local.journal).await.is_err());
+    assert!(fake.execute(&send, &journal).await.is_err());
     assert_eq!(fake.writes(), 2);
     fake.fixture["create"]["estimate"]["response"] =
         fake.fixture["create"]["estimate"]["send"]["response"].clone();
-    let sent = fake
-        .sales()
-        .reconcile(&send, &local.journal, "90")
-        .await
-        .unwrap();
+    let sent = fake.sales().reconcile(&send, &journal, "90").await.unwrap();
     assert_eq!(sent["EmailStatus"], "EmailSent");
-    assert_eq!(
-        fake.sales().execute(&send, &local.journal).await.unwrap(),
-        sent
-    );
+    assert_eq!(fake.execute(&send, &journal).await.unwrap(), sent);
     assert_eq!(fake.writes(), 2);
     assert!(
-        local
-            .journal
-            .inspect(&digest)
+        journal
+            .describe(&digest)
             .unwrap()
-            .contains("EmailSent")
+            .contains("Sent estimate 90")
     );
 }
 
 #[tokio::test]
 async fn proposals_are_human_readable_exact_and_name_their_identity() {
     let fake = ContractTransport::new();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let sales = fake.sales();
     let p = sales
         .prepare(Kind::Invoice, fake.sale(Kind::Invoice))
@@ -905,14 +851,14 @@ async fn proposals_are_human_readable_exact_and_name_their_identity() {
         "Service proposal",
         "POST /v3/company/123/invoice?minorversion=75",
         "\"EmailStatus\": \"NotSet\"",
-        &format!("qbo document approve {}", p.digest().unwrap()),
+        &format!("Digest: {}", p.digest().unwrap()),
     ] {
         assert!(text.contains(expected), "missing {expected:?} in\n{text}");
     }
     assert!(!text.contains("NeedToSend"));
     assert!(!text.contains("in-process-placeholder"));
-    local.approved(&p);
-    sales.execute(&p, &local.journal).await.unwrap();
+    journal.save(&p).unwrap();
+    fake.execute(&p, &journal).await.unwrap();
     let send = sales
         .prepare_send(Kind::Invoice, "90", "other@example.invalid")
         .await
@@ -962,7 +908,8 @@ fn sandbox_baseline() -> ContractTransport {
 #[tokio::test]
 async fn actual_cad_sandbox_baseline_prepares_without_recipient_and_replays_safely() {
     let fake = sandbox_baseline();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let p = fake
         .sales()
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
@@ -996,14 +943,11 @@ async fn actual_cad_sandbox_baseline_prepares_without_recipient_and_replays_safe
             .iter()
             .all(|r| !r.url().path().ends_with("/preferences/123"))
     );
-    local.approved(&p);
+    journal.save(&p).unwrap();
     // All writes below are captured in-process; there is no network transport.
-    let result = fake.sales().execute(&p, &local.journal).await.unwrap();
+    let result = fake.execute(&p, &journal).await.unwrap();
     assert_eq!(result["TotalAmt"], 113);
-    assert_eq!(
-        fake.sales().execute(&p, &local.journal).await.unwrap(),
-        result
-    );
+    assert_eq!(fake.execute(&p, &journal).await.unwrap(), result);
     assert_eq!(fake.writes(), 1);
     let reads = fake.requests.borrow().len();
     assert!(
@@ -1056,12 +1000,13 @@ async fn same_kind_duplicate_number_is_checked_again_before_creation() {
             kind.entity()
         );
         fake.fixture["duplicate_queries"][&query] = json!({"QueryResponse":{}});
-        let local = TestJournal::new();
+        let records = FakeRecords::default();
+        let journal = Journal::new(&records);
         let p = fake.sales().prepare(kind, fake.sale(kind)).await.unwrap();
-        local.approved(&p);
+        journal.save(&p).unwrap();
         fake.fixture["duplicate_queries"][&query] =
             json!({"QueryResponse":{kind.entity():[{"Id":"91"}]}});
-        let error = fake.sales().execute(&p, &local.journal).await.unwrap_err();
+        let error = fake.execute(&p, &journal).await.unwrap_err();
         assert!(error.to_string().contains("duplicate document number"));
         assert!(fake.sales().prepare(kind, fake.sale(kind)).await.is_err());
         assert_eq!(fake.writes(), 0);
@@ -1089,18 +1034,18 @@ async fn unsupported_effective_schedules_are_rejected_and_evidence_drift_invalid
         assert_eq!(fake.writes(), 0);
     }
     let mut fake = sandbox_baseline();
-    let local = TestJournal::new();
+    let records = FakeRecords::default();
+    let journal = Journal::new(&records);
     let p = fake
         .sales()
         .prepare(Kind::Estimate, fake.sale(Kind::Estimate))
         .await
         .unwrap();
-    local.approved(&p);
+    journal.save(&p).unwrap();
     fake.fixture["reads"]["taxrate/12"]["TaxRate"]["EffectiveTaxRate"][0]["EffectiveDate"] =
         json!("1981-06-19T00:00:00-07:00");
     assert!(
-        fake.sales()
-            .execute(&p, &local.journal)
+        fake.execute(&p, &journal)
             .await
             .unwrap_err()
             .to_string()
