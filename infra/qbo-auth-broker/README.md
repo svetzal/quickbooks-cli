@@ -69,8 +69,8 @@ live use; this change does not assert they were externally verified.
 
 ## Page content status
 
-`lambda/app.py` serves `lambda/pages.json`. The current text covers client use
-and is a draft. The owner must approve it before it is deployed.
+`lambda/app.py` serves `lambda/pages.json`. The owner approved the current text on
+2026-12-22. Any change to it needs the owner's approval before it is deployed.
 The deployment uses a content-addressed S3 key so a code change updates Lambda.
 The audit checks every pinned transitive runtime dependency exported from
 `uv.lock`; it skips dependency resolution because the export is complete.
@@ -106,18 +106,13 @@ code from a bounded upstream body. Every other upstream failure, including
 rejected broker client credentials, returns a generic 502 with no upstream
 text.
 
-## Remaining live checks
+## Live checks
 
-With a separately configured Intuit sandbox company, the owner still needs
-to verify DNS/TLS, browser authorization, actual DynamoDB conditions/IAM,
-Secrets Manager access, refresh rotation, revocation, CLI secret-store
-storage, reconnection and customer lookup end to end. No live sandbox check,
-external scan, MFA enforcement or provider no-training configuration has
-been verified by this work. Intuit's documented
+[Application status](../../APPLICATION.md) says what has been checked against
+Intuit and the deployed broker, and what has not. Intuit's documented
 [OAuth revocation interface](https://developer.intuit.com/app/developer/qbo/docs/develop/authentication-and-authorization/oauth-2.0)
 is the reference for the revoke request; local doubles do not prove Intuit
 service behavior.
-
 
 `requirements.txt` is a generated runtime-only compatibility export for
 `audit.sh`. `uv.lock` remains authoritative. Regenerate from the repository

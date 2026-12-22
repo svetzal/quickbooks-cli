@@ -23,43 +23,44 @@ approval and production credentials belong to that app and do not carry over.
 ## Owner declarations
 
 - The owner approved the privacy policy and the terms for internal use on
-  2026-10-19. The text in `infra/qbo-auth-broker/lambda/pages.json` has since
-  changed to cover client use. The owner must approve it before it is deployed.
+  2026-10-19, and the text that covers client use on 2026-12-22. That text is
+  deployed.
 - The owner confirmed on 2026-10-19 that ChatGPT model training and Codex
-  environment training are disabled. The new privacy text also covers Anthropic,
-  and the owner has not confirmed that setting yet.
+  environment training are disabled. The privacy text also covers Anthropic. Settle
+  which accounts may receive client records before a client connects.
 
 Nothing here certifies MFA enforcement by Intuit, external scans or wider
 organizational controls.
 
-## Checked live, with an earlier release
+## Checked live
 
-The single-company release, with the gilt app and broker contract v2, passed connection, token
-refresh, revocation, reconnection and a customer lookup with a sandbox company. It
-also passed connection, refresh and a customer lookup with Mojility's production
-company. HTTPS, the public pages and their security headers passed on the
-deployed broker.
+On 2026-12-22, with Mojility Connect, broker contract v3 and a Canadian sandbox
+company:
 
-A live check showed that `SELECT * FROM Preferences` works and that
-`GET preferences/ID` does not. It also showed that the ID in `CompanyInfo` is not
-the company ID that a request uses.
+- The public pages answer. A session request without an operator key gets HTTP 403.
+- `company connect` works, and so does an invitation from its page to collection.
+  Collecting early reports that it is pending. A used link gets HTTP 410.
+- `export` read all 28 kinds, and each count matched `SELECT COUNT(*)`. Some kinds
+  had no records.
+- `ORDERBY Id` is accepted. Smaller pages of customers, accounts, invoices and
+  purchases gave the same records in the same order as one large page. The order
+  is not strictly by number. The sandbox has fewer than 1000 records of any kind,
+  so a second full page is not proven.
+- All sixteen reports run, including `tax-summary` for the Canada Revenue Agency.
+- A refused query shows QuickBooks' fault and `intuit_tid`.
+
+An earlier release, with the gilt app, showed that `SELECT * FROM Preferences`
+works and that `GET preferences/ID` does not. It also showed that the ID in
+`CompanyInfo` is not the company ID that a request uses.
 
 ## Not checked live yet
 
-Local tests cover all of these. None has run against Intuit or a deployed broker:
+Local tests cover these:
 
-- broker contract v3, the operator key, invitations and several companies
-- the new record kinds, `query`, reports and export
+- token refresh and revocation through broker contract v3
+- two companies at once, and any production company
 - creating and sending estimates and invoices, which need a sandbox company, an
   owner's grant and an owner who has read the proposal
-
-Three assumptions need a check in a sandbox company before anyone relies on them:
-
-- Pages are read with `ORDERBY Id`. Intuit's reference does not list `Id` as
-  sortable. The CLI fails if an ID comes twice, and compares the total with
-  QuickBooks' count.
-- `SELECT COUNT(*)` with the same filter is expected to work for every kind.
-- `tax-summary` may not exist for Canadian companies.
 
 ## Contracts
 
