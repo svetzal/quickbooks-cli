@@ -165,8 +165,8 @@ fn failed_update_and_create_leave_the_provider_records_untouched() {
 #[test]
 fn logout_visits_accounts_in_order_and_stops_at_the_first_provider_error() {
     use crate::secrets::{
-        delete_all, get_client_secret, get_refresh_token, has_refresh_token, set_access_token,
-        set_client_secret, set_realm_id, set_refresh_token,
+        delete_all, entry, get_refresh_token, has_refresh_token, set_access_token, set_realm_id,
+        set_refresh_token,
     };
     use keyring_core::Error;
 
@@ -177,11 +177,14 @@ fn logout_visits_accounts_in_order_and_stops_at_the_first_provider_error() {
         Some(Error::NoEntry)
     ));
 
-    set_client_secret("client fixture").unwrap();
+    // Earlier releases stored this entry; logout must still remove it.
+    entry("client-secret")
+        .unwrap()
+        .set_password("client fixture")
+        .unwrap();
     set_access_token("access fixture").unwrap();
     set_refresh_token("refresh fixture").unwrap();
     set_realm_id("realm fixture").unwrap();
-    assert_eq!(get_client_secret().unwrap(), "client fixture");
     assert_eq!(get_refresh_token().unwrap(), "refresh fixture");
     assert!(has_refresh_token().unwrap());
 

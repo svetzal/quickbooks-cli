@@ -34,38 +34,16 @@ impl fmt::Display for QboEnvironment {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct QboConfig {
     pub environment: QboEnvironment,
-    #[serde(default)]
-    pub auth_mode: AuthMode,
-    pub redirect_uri: String,
     pub client_id: Option<String>,
     #[serde(skip_serializing)]
     pub realm_id: Option<String>,
     pub broker_url: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AuthMode {
-    #[default]
-    Direct,
-    Broker,
-}
-
-impl fmt::Display for AuthMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Direct => write!(f, "direct"),
-            Self::Broker => write!(f, "broker"),
-        }
-    }
-}
-
 impl Default for QboConfig {
     fn default() -> Self {
         Self {
             environment: QboEnvironment::Sandbox,
-            auth_mode: AuthMode::Direct,
-            redirect_uri: "http://localhost:8734/callback".to_string(),
             client_id: None,
             realm_id: None,
             broker_url: None,

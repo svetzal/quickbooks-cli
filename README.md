@@ -21,8 +21,8 @@ an unlocked Secret Service and the DBus development package to build.
 See [installation and connection](book/src/connect.md) and
 [operation, disconnection and migration](book/src/operations.md).
 `qbo auth logout` clears local state without revoking Intuit authorization.
-Direct login uses stdin or the platform secret store for client secrets;
-`--client-secret` and `QBO_CLIENT_SECRET` are no longer supported.
+The broker is the only way to connect. The app's client secret stays in AWS
+Secrets Manager and never reaches this machine.
 
 ## Estimates and invoices
 

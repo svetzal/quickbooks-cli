@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Remove direct OAuth mode: the localhost callback, `--client-id`,
+  `--client-secret-stdin`, `--redirect-uri` and `--callback-bind`. The app's keys
+  live only in AWS Secrets Manager, so the broker is the only way to connect.
 - Add read-only accounting reference/document lookups and constrained CAD service
   estimate/invoice proposals with decimal money and explicit tax codes.
 - Add digest-bound, separate review/approval/execution for sandbox creation and

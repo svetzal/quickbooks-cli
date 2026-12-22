@@ -23,18 +23,5 @@ configured environment determines the resulting connection; the CLI flag
 is a fallback for older responses. The public broker pages in this change
 are proposals awaiting owner review and deployment.
 
-For direct OAuth, register a loopback redirect URI and pass the client ID.
-Use `--client-secret-stdin` with a secure secret-store pipe, or omit it to
-reuse the platform secret store. Never type the secret in arguments, shell
-history, environment variables or a temporary file. For example, if the
-secret is already in the macOS Keychain entry used by this CLI:
-
-```sh
-security find-generic-password -s mojility-qbo-cli -a client-secret -w |
-  qbo auth login --client-id YOUR_PUBLIC_CLIENT_ID --client-secret-stdin
-```
-
-Direct mode requires the redirect port to match `--callback-bind` and the
-path to be `/callback`. The default is `http://localhost:8734/callback`.
-Direct callbacks and browser result requests have finite waits. Follow the
-clean result redirect in the browser to finish the local handshake.
+The broker is the only way to connect. The app's client secret stays in AWS
+Secrets Manager and never reaches this machine.

@@ -26,15 +26,6 @@ pub fn get_realm_id() -> Result<Option<String>> {
     optional(entry(REALM_ID)?.get_password())
 }
 
-pub fn set_client_secret(secret: &str) -> Result<()> {
-    entry(CLIENT_SECRET)?.set_password(secret)?;
-    Ok(())
-}
-
-pub fn get_client_secret() -> Result<String> {
-    get_password(CLIENT_SECRET)
-}
-
 pub fn set_access_token(token: &str) -> Result<()> {
     entry(ACCESS_TOKEN)?.set_password(token)?;
     Ok(())

@@ -28,7 +28,6 @@ async fn handle_auth(command: AuthCommand) -> Result<()> {
         AuthCommand::Status => {
             let config = QboConfig::load()?;
             println!("Environment: {}", config.environment);
-            println!("Auth mode: {}", config.auth_mode);
             println!(
                 "Realm ID: {}",
                 config.realm_id.as_deref().unwrap_or("not connected")
@@ -41,7 +40,6 @@ async fn handle_auth(command: AuthCommand) -> Result<()> {
                 "Broker URL: {}",
                 config.broker_url.as_deref().unwrap_or("not configured")
             );
-            println!("Redirect URI: {}", config.redirect_uri);
             println!(
                 "Refresh token: {}",
                 if secrets::has_refresh_token()? {

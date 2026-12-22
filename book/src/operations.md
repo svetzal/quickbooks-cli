@@ -19,15 +19,15 @@ expired or revoked (`invalid_grant`), the broker answers HTTP 401
 failures stay a generic HTTP 502 and are not a reason to reconnect.
 
 `qbo auth disconnect` asks Intuit to revoke access before removing local
-credentials and configuration. Broker and direct connections behave the
-same way: local auth is removed only after revocation is confirmed. Any
+credentials and configuration. Local auth is removed only after revocation is
+confirmed. Any
 failure or unconfirmed result preserves local auth so you can retry, or
 disconnect through QuickBooks Connected Apps and then run `qbo auth logout`. If local
 cleanup fails after remote success, resolve the secret-store error and use
 `qbo auth logout` to finish local removal. `logout` alone only removes local
 auth; it does not revoke the Intuit connection.
 
-Client secrets and tokens are stored in the platform secret store. Config
+Tokens are stored in the platform secret store. Config
 contains connection metadata only. Do not redirect secret-store output to
 files, enable HTTP body logging, or share authorization callback URLs.
 
