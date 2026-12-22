@@ -12,10 +12,11 @@ companies and for the companies of clients that approve it. The
 which always includes write access. Read-only is a rule of this CLI and not of
 Intuit's approval.
 
-The app was created on 2026-12-22 and is in development. It has development keys
-for sandbox companies only. It has no production keys, because Intuit's app
-questionnaire for it is drafted but not submitted. The answers must describe an app that client
-companies connect to.
+The app was created on 2026-12-22. The owner submitted Intuit's app questionnaire
+that day and Intuit approved it, so the app has production keys. The broker holds
+them in AWS Secrets Manager and uses them for production requests. No production
+company is connected yet. The questionnaire describes an app that client companies
+connect to.
 
 An earlier Intuit app, gilt, served the single-company release and was deleted on
 2026-12-22. Its approval and production credentials did not carry over.
