@@ -17,8 +17,8 @@ for sandbox companies only. It has no production keys, because nobody has filled
 in Intuit's app questionnaire for it. The answers must describe an app that client
 companies connect to.
 
-An earlier Intuit app, gilt, served the single-company release. Its questionnaire,
-approval and production credentials belong to that app and do not carry over.
+An earlier Intuit app, gilt, served the single-company release and was deleted on
+2026-12-22. Its approval and production credentials did not carry over.
 
 ## Owner declarations
 
@@ -47,6 +47,8 @@ company:
   is not strictly by number. The sandbox has fewer than 1000 records of any kind,
   so a second full page is not proven.
 - All sixteen reports run, including `tax-summary` for the Canada Revenue Agency.
+- Two commands that ran together after the access token expired made one refresh
+  call to the broker. The second command waited and used the new token.
 - A refused query shows QuickBooks' fault and `intuit_tid`.
 
 An earlier release, with the gilt app, showed that `SELECT * FROM Preferences`
@@ -57,7 +59,7 @@ works and that `GET preferences/ID` does not. It also showed that the ID in
 
 Local tests cover these:
 
-- token refresh and revocation through broker contract v3
+- revocation through broker contract v3
 - two companies at once, and any production company
 - creating and sending estimates and invoices, which need a sandbox company, an
   owner's grant and an owner who has read the proposal

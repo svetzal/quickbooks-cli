@@ -24,14 +24,6 @@ Parameters:
     Description: S3 key for the packaged Lambda zip.
 
 Resources:
-  # Holds the retired gilt app's keys. The broker no longer reads it. Remove it when gilt is deleted.
-  ClientCredentialsSecret:
-    Type: AWS::SecretsManager::Secret
-    Properties:
-      Name: !Sub "${AppName}/intuit-client-credentials"
-      Description: Intuit OAuth client ID and client secret JSON for the configured QboEnvironment.
-      SecretString: '{"client_id":"replace-me","client_secret":"replace-me"}'
-
   SandboxCredentialsSecret:
     Type: AWS::SecretsManager::Secret
     Properties:
