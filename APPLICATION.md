@@ -27,8 +27,8 @@ An earlier Intuit app, gilt, served the single-company release and was deleted o
   deployed.
 - The owner decided on 2026-12-22 that customers' records do not go to AI
   providers. The CLI writes a production company's records to local files and never
-  prints them. The deployed privacy text still says that records may be sent to
-  Anthropic and OpenAI. New text waits for the owner's approval.
+  prints them. The owner approved privacy text that says so on the same day, and it
+  is deployed.
 - The owner confirmed on 2026-10-19 that ChatGPT model training and Codex
   environment training are disabled.
 
