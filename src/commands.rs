@@ -5,11 +5,12 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{
     app::App,
-    cli::{Cli, Command, CompanyCommand, DateArgs, DocumentCommand, RecordsCommand},
+    cli::{Cli, Command, CompanyCommand, DateArgs, DocumentCommand, RecordsCommand, ReportCommand},
     company::{Alias, connect, manage, select::select},
     qbo::{
         documents,
         records::{self, Filter},
+        reports,
         sales::{
             Sale,
             journal::{Journal, RecordFiles},
@@ -93,6 +94,27 @@ pub async fn run(
                 Ok(records::outline(&record))
             }
         },
+        Command::Report(ReportCommand::List) => Ok(reports::list()),
+        Command::Report(ReportCommand::Run {
+            report,
+            from,
+            to,
+            basis,
+            tax_agency,
+            json,
+        }) => {
+            let options = reports::Options {
+                from,
+                to,
+                basis,
+                tax_agency,
+            };
+            let result = reports::run(&choose()?.reader(), report, &options).await?;
+            if json {
+                return Ok(serde_json::to_string_pretty(&result)?);
+            }
+            Ok(reports::render(&result))
+        }
         Command::Query { statement } => {
             let statement = records::single_select(&statement)?;
             let response = choose()?.reader().query(statement).await?;

@@ -5,7 +5,13 @@ use clap::{Args, Parser, Subcommand};
 use crate::{
     company::Alias,
     config::QboEnvironment,
-    qbo::{date::Date, permit::Grant, records::RecordKind, sales::Kind},
+    qbo::{
+        date::Date,
+        permit::Grant,
+        records::RecordKind,
+        reports::{Basis, Report},
+        sales::Kind,
+    },
 };
 
 /// Read QuickBooks Online companies, and plan and create sales documents.
@@ -24,6 +30,7 @@ Examples:
   qbo setup --broker-url https://qbo-auth.mojility.ca
   qbo company invite acme --environment production
   qbo records list invoice --since 2026-01-01 --company acme
+  qbo report run profit-and-loss --from 2026-01-01 --to 2026-03-31 --company acme
 
 Support: info@mojility.ca"
 )]
@@ -45,6 +52,9 @@ pub enum Command {
     /// List and show records in a company's books
     #[command(subcommand)]
     Records(RecordsCommand),
+    /// Run QuickBooks' own reports, such as profit-and-loss
+    #[command(subcommand)]
+    Report(ReportCommand),
     /// Run one SELECT statement and print the result as JSON
     #[command(after_help = "\
 QuickBooks returns 100 records unless the statement has MAXRESULTS, and never more than 1000. \
@@ -237,6 +247,47 @@ Examples:
     },
     /// List the kinds of record and the filters each accepts, without using the network
     Kinds,
+}
+
+#[derive(Debug, Subcommand)]
+#[command(after_help = "\
+These commands only read.
+
+Examples:
+  qbo report list
+  qbo report run balance-sheet --from 2026-01-01 --to 2026-03-31 --basis cash
+  qbo report run aged-receivables --to 2026-03-31")]
+pub enum ReportCommand {
+    /// List the reports and the options each accepts, without using the network
+    List,
+    /// Run one report and print it as an indented table
+    #[command(after_help = "\
+Without dates QuickBooks chooses the period, and the first line of the report says which. \
+Intuit advises a period of six months at most for one report.
+
+Examples:
+  qbo report run profit-and-loss --from 2026-01-01 --to 2026-03-31
+  qbo report run aged-payables --to 2026-03-31 --json")]
+    Run {
+        /// Report, from `qbo report list`
+        #[arg(value_enum, value_name = "NAME", hide_possible_values = true)]
+        report: Report,
+        /// First day of the period
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        from: Option<Date>,
+        /// Last day of the period, or the day of a balance
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        to: Option<Date>,
+        /// Accounting basis. The company's own setting applies without it
+        #[arg(long, value_enum)]
+        basis: Option<Basis>,
+        /// QuickBooks ID of the tax agency, for tax-summary only
+        #[arg(long, value_name = "ID")]
+        tax_agency: Option<String>,
+        /// Print the QuickBooks report as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
