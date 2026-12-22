@@ -13,8 +13,8 @@ which always includes write access. Read-only is a rule of this CLI and not of
 Intuit's approval.
 
 The app was created on 2026-12-22 and is in development. It has development keys
-for sandbox companies only. It has no production keys, because nobody has filled
-in Intuit's app questionnaire for it. The answers must describe an app that client
+for sandbox companies only. It has no production keys, because Intuit's app
+questionnaire for it is drafted but not submitted. The answers must describe an app that client
 companies connect to.
 
 An earlier Intuit app, gilt, served the single-company release and was deleted on
