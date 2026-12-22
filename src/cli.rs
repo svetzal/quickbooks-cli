@@ -66,6 +66,34 @@ Example:
         /// The statement, in Intuit's query language
         statement: String,
     },
+    /// Copy a company's records to private local files, one JSON record per line
+    #[command(after_help = "\
+Reads QuickBooks and writes files here; nothing in QuickBooks changes. The folder gets one \
+.jsonl file per kind and manifest.json. The command fails, naming the kind, when a file has \
+fewer or more records than QuickBooks counts.
+
+Employees and time activities are left out unless --only names them. The files hold a \
+company's books in plain text, so delete them when they are no longer needed.
+
+Examples:
+  qbo export ~/acme-2026-q1 --since 2026-01-01 --until 2026-03-31 --company acme
+  qbo export ~/acme-parties --only customer,vendor --company acme")]
+    Export {
+        /// New or empty folder to write to
+        #[arg(value_name = "DIR")]
+        directory: PathBuf,
+        /// Export only these kinds, from `qbo records kinds`
+        #[arg(
+            long,
+            value_enum,
+            value_name = "KIND,...",
+            value_delimiter = ',',
+            hide_possible_values = true
+        )]
+        only: Vec<RecordKind>,
+        #[command(flatten)]
+        dates: DateArgs,
+    },
     /// Plan, review and execute estimates and invoices
     #[command(subcommand)]
     Document(DocumentCommand),

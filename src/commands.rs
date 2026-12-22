@@ -9,6 +9,7 @@ use crate::{
     company::{Alias, connect, manage, select::select},
     qbo::{
         documents,
+        export::{self, Directory},
         records::{self, Filter},
         reports,
         sales::{
@@ -126,6 +127,20 @@ pub async fn run(
                 );
             }
             Ok(serde_json::to_string_pretty(&response)?)
+        }
+        Command::Export {
+            directory,
+            only,
+            dates,
+        } => {
+            let request = export::Request {
+                only: &only,
+                dates: filter(dates),
+            };
+            let folder = Directory(&directory);
+            let report =
+                export::export(&choose()?, app.clock, app.console, &folder, &request).await?;
+            Ok(format!("{report}\nFolder: {}", directory.display()))
         }
         Command::Document(command) => {
             let files = RecordFiles::open(&paths.journal)?;
