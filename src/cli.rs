@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use crate::{
     company::Alias,
     config::QboEnvironment,
-    qbo::{permit::Grant, sales::Kind},
+    qbo::{date::Date, permit::Grant, records::RecordKind, sales::Kind},
 };
 
 /// Read QuickBooks Online companies, and plan and create sales documents.
@@ -23,7 +23,7 @@ that needs one fails and lists them. A write accepts only the --company flag.
 Examples:
   qbo setup --broker-url https://qbo-auth.mojility.ca
   qbo company invite acme --environment production
-  qbo company list
+  qbo records list invoice --since 2026-01-01 --company acme
 
 Support: info@mojility.ca"
 )]
@@ -42,6 +42,20 @@ pub enum Command {
     /// Connect companies and control what may be written to each
     #[command(subcommand)]
     Company(CompanyCommand),
+    /// List and show records in a company's books
+    #[command(subcommand)]
+    Records(RecordsCommand),
+    /// Run one SELECT statement and print the result as JSON
+    #[command(after_help = "\
+QuickBooks returns 100 records unless the statement has MAXRESULTS, and never more than 1000. \
+`qbo records list KIND --all` reads all of them.
+
+Example:
+  qbo query \"SELECT Id, DisplayName FROM Customer WHERE Balance > '0' MAXRESULTS 1000\"")]
+    Query {
+        /// The statement, in Intuit's query language
+        statement: String,
+    },
     /// Plan, review and execute estimates and invoices
     #[command(subcommand)]
     Document(DocumentCommand),
@@ -82,7 +96,7 @@ Examples:
   qbo company connect acme-sandbox --environment sandbox
   qbo company connect acme")]
     Connect {
-        /// Short name for the company: lower-case letters, digits and hyphens
+        /// Short name for the company: lowercase letters, digits and hyphens
         name: Alias,
         /// Which kind of company to connect
         #[arg(long, value_enum)]
@@ -99,7 +113,7 @@ pending, this prints the same one again.
 Example:
   qbo company invite acme --environment production")]
     Invite {
-        /// Short name for the company: lower-case letters, digits and hyphens
+        /// Short name for the company: lowercase letters, digits and hyphens
         name: Alias,
         /// Which kind of company the client will connect
         #[arg(long, value_enum)]
@@ -171,6 +185,75 @@ pub struct GrantArgs {
     /// Make the change, instead of showing it
     #[arg(long)]
     pub apply: bool,
+}
+
+#[derive(Debug, Subcommand)]
+#[command(after_help = "\
+These commands only read.
+
+Examples:
+  qbo records kinds
+  qbo records list invoice --since 2026-01-01 --until 2026-03-31
+  qbo records list customer --all --json
+  qbo records show bill 145")]
+pub enum RecordsCommand {
+    /// List records of one kind
+    #[command(after_help = "\
+Examples:
+  qbo records list invoice --since 2026-01-01
+  qbo records list account --include-inactive --all")]
+    List {
+        /// Kind of record, from `qbo records kinds`
+        #[arg(value_enum, value_name = "KIND", hide_possible_values = true)]
+        kind: RecordKind,
+        /// The most records to read
+        #[arg(long, default_value_t = 100, value_parser = at_least_one)]
+        limit: usize,
+        /// Read every matching record
+        #[arg(long, conflicts_with = "limit")]
+        all: bool,
+        #[command(flatten)]
+        dates: DateArgs,
+        /// Include accounts, customers and other list records that were made inactive
+        #[arg(long)]
+        include_inactive: bool,
+        /// Print the QuickBooks records as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one record in full
+    #[command(
+        after_help = "Examples:\n  qbo records show bill 145\n  qbo records show preferences"
+    )]
+    Show {
+        /// Kind of record, from `qbo records kinds`
+        #[arg(value_enum, value_name = "KIND", hide_possible_values = true)]
+        kind: RecordKind,
+        /// QuickBooks ID. Not needed for company-info and preferences
+        id: Option<String>,
+        /// Print the QuickBooks record as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the kinds of record and the filters each accepts, without using the network
+    Kinds,
+}
+
+#[derive(Debug, Args)]
+pub struct DateArgs {
+    /// Only transactions dated on or after this day
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub since: Option<Date>,
+    /// Only transactions dated on or before this day
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    pub until: Option<Date>,
+}
+
+fn at_least_one(value: &str) -> Result<usize, String> {
+    match value.parse() {
+        Ok(number) if number > 0 => Ok(number),
+        _ => Err("expected a whole number of 1 or more".into()),
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -254,6 +337,10 @@ mod tests {
             "qbo company invite acme",
             "qbo company connect Acme --environment sandbox",
             "qbo auth login",
+            "qbo records list invoice --all --limit 5",
+            "qbo records list invoice --limit 0",
+            "qbo records list invoice --since 2026-02-30",
+            "qbo records list ledger",
         ] {
             assert!(
                 Cli::try_parse_from(args.split(' ')).is_err(),

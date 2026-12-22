@@ -1,5 +1,25 @@
 //! Calendar dates as QuickBooks writes them. They sort correctly as text.
+use std::{fmt, str::FromStr};
+
 use anyhow::{Result, ensure};
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Date(String);
+
+impl FromStr for Date {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        check(value)?;
+        Ok(Self(value.into()))
+    }
+}
+
+impl fmt::Display for Date {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 pub fn check(value: &str) -> Result<()> {
     let bytes = value.as_bytes();
@@ -44,8 +64,9 @@ mod tests {
             "ééééé",
             "2026-1-1",
         ] {
-            assert!(check(value).is_err(), "{value}");
+            assert!(value.parse::<Date>().is_err(), "{value}");
         }
-        assert!(check("2024-02-29").is_ok());
+        let leap: Date = "2024-02-29".parse().unwrap();
+        assert!(leap < "2024-03-01".parse().unwrap());
     }
 }
