@@ -48,8 +48,7 @@ company:
   had no records.
 - `ORDERBY Id` is accepted. Smaller pages of customers, accounts, invoices and
   purchases gave the same records in the same order as one large page. The order
-  is not strictly by number. The sandbox has fewer than 1000 records of any kind,
-  so a second full page is not proven.
+  is not strictly by number.
 - All sixteen reports run, including `tax-summary` for the Canada Revenue Agency.
 - Two commands that ran together after the access token expired made one refresh
   call to the broker. The second command waited and used the new token.
@@ -60,6 +59,9 @@ company:
 On the same day, with the production keys and Mojility's own company:
 
 - An invitation worked from its page to collection.
+- `export` read the 26 default kinds. Each count matched QuickBooks and no ID came
+  twice. Two kinds had more than 1000 records, so reading several pages is proven.
+  A sandbox company was read at the same time.
 - `records show company-info --output` wrote a private file.
 - `records list`, `records show` and `report run` without `--output` were refused,
   and so were `document execute` and a file in a Git working tree.
@@ -73,7 +75,6 @@ works and that `GET preferences/ID` does not. It also showed that the ID in
 Local tests cover these:
 
 - revocation through broker contract v3
-- exporting a production company, and reading two companies at the same time
 - creating and sending estimates and invoices, which need a sandbox company, an
   owner's grant and an owner who has read the proposal
 
