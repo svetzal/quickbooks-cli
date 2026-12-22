@@ -12,24 +12,29 @@ companies and for the companies of clients that approve it. The
 which always includes write access. Read-only is a rule of this CLI and not of
 Intuit's approval.
 
+The app was created on 2026-12-22 and is in development. It has development keys
+for sandbox companies only. It has no production keys, because nobody has filled
+in Intuit's app questionnaire for it. The answers must describe an app that client
+companies connect to.
+
+An earlier Intuit app, gilt, served the single-company release. Its questionnaire,
+approval and production credentials belong to that app and do not carry over.
+
 ## Owner declarations
 
 - The owner approved the privacy policy and the terms for internal use on
   2026-10-19. The text in `infra/qbo-auth-broker/lambda/pages.json` has since
   changed to cover client use. The owner must approve it before it is deployed.
-- The owner completed Intuit's app questionnaire, and Intuit reported it as
-  Approved. The app got production credentials on 2026-10-19. The questionnaire
-  described a private internal app. The owner should check whether connecting
-  client companies needs a new or changed submission.
-- The owner confirmed that ChatGPT model training and Codex environment training
-  are disabled.
+- The owner confirmed on 2026-10-19 that ChatGPT model training and Codex
+  environment training are disabled. The new privacy text also covers Anthropic,
+  and the owner has not confirmed that setting yet.
 
 Nothing here certifies MFA enforcement by Intuit, external scans or wider
 organizational controls.
 
 ## Checked live, with an earlier release
 
-The single-company release, with broker contract v2, passed connection, token
+The single-company release, with the gilt app and broker contract v2, passed connection, token
 refresh, revocation, reconnection and a customer lookup with a sandbox company. It
 also passed connection, refresh and a customer lookup with Mojility's production
 company. HTTPS, the public pages and their security headers passed on the
