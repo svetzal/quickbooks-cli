@@ -14,9 +14,9 @@ Intuit's approval.
 
 The app was created on 2026-12-22. The owner submitted Intuit's app questionnaire
 that day and Intuit approved it, so the app has production keys. The broker holds
-them in AWS Secrets Manager and uses them for production requests. No production
-company is connected yet. The questionnaire describes an app that client companies
-connect to.
+them in AWS Secrets Manager and uses them for production requests. The first
+production company is Mojility's own. The questionnaire describes an app that client
+companies connect to.
 
 An earlier Intuit app, gilt, served the single-company release and was deleted on
 2026-12-22. Its approval and production credentials did not carry over.
@@ -57,6 +57,13 @@ company:
   `--output`, and refuse a file that exists.
 - A refused query shows QuickBooks' fault and `intuit_tid`.
 
+On the same day, with the production keys and Mojility's own company:
+
+- An invitation worked from its page to collection.
+- `records show company-info --output` wrote a private file.
+- `records list`, `records show` and `report run` without `--output` were refused,
+  and so were `document execute` and a file in a Git working tree.
+
 An earlier release, with the gilt app, showed that `SELECT * FROM Preferences`
 works and that `GET preferences/ID` does not. It also showed that the ID in
 `CompanyInfo` is not the company ID that a request uses.
@@ -66,8 +73,7 @@ works and that `GET preferences/ID` does not. It also showed that the ID in
 Local tests cover these:
 
 - revocation through broker contract v3
-- two companies at once, and any production company, including the refusal to
-  print its records
+- exporting a production company, and reading two companies at the same time
 - creating and sending estimates and invoices, which need a sandbox company, an
   owner's grant and an owner who has read the proposal
 
