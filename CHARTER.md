@@ -1,11 +1,24 @@
 # QuickBooks CLI
 
-Connect Mojility Inc.'s internal bookkeeping workflow to QuickBooks Online.
-The CLI reads accounting records and will prepare estimates and invoices for
-owner review. The OAuth broker keeps the Intuit client secret in AWS Secrets
-Manager and transfers tokens to the CLI for storage in the platform secret
-store. This tool does not process payments, provide financial advice, or train
-AI models. It does not replace QuickBooks as the accounting source of truth.
+`qbo` connects QuickBooks Online companies to Mojility Inc.'s bookkeeping and
+client work. It reads Mojility's own books and the books of client companies
+that have approved the connection.
+
+Every company starts read-only. The CLI can also create and send estimates and
+invoices, but only the kinds of write that the client agreed to and the owner
+granted for that company. In this release it writes to sandbox companies only.
+
+All companies connect through one Intuit app, Mojility Connect. The OAuth broker
+keeps the app's client secret in AWS Secrets Manager. It passes tokens to the
+CLI, which stores them in the platform secret store.
+
+Intuit has no read-only permission for accounting data. Its approval gives read
+and write access, and the read-only rule is enforced by this CLI alone. Anyone
+who holds a company's token could bypass the rule, so the tokens need the same
+care as write access.
+
+The CLI does not process payments, give financial advice or train AI models.
+QuickBooks stays the source of truth for the accounts.
 
 Live accounting writes and sending documents need explicit operator intent.
-Tests must use sandbox companies or in-process transport doubles.
+Tests use in-process doubles. Live checks use sandbox companies.

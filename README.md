@@ -1,61 +1,61 @@
 # QuickBooks CLI
 
-Private bookkeeping integration for Mojility Inc. Source is MIT licensed.
-Read [the charter](CHARTER.md) for scope. The accounting API supports read-only lookups and reviewed sandbox service
-estimates/invoices. Production writes are disabled; no payment processing or AI
-training is implemented.
+`qbo` reads QuickBooks Online companies from the command line: Mojility Inc.'s
+own books, and those of client companies that have approved the connection. It
+can also plan, create and send estimates and invoices in sandbox companies.
+Read [the charter](CHARTER.md) for its scope. The source is MIT licensed.
+
+## Read-only means enforced here
+
+Every company starts read-only. Intuit itself has no read-only permission for
+accounting data: when a company approves the connection, Intuit grants read and
+write access. This CLI is what keeps a company read-only. Its read commands can
+only send GET requests, and a write needs a permission that the owner grants for
+one company and one kind of document. Anyone who takes a token out of the secret
+store could bypass that, so protect this machine as you would protect write
+access. This release writes to sandbox companies only.
 
 ## Install and use
 
 ```sh
 cargo install --locked --path .
-qbo auth login --broker-url https://qbo-auth.mojility.ca --environment sandbox
-qbo customer list
-qbo auth disconnect
+qbo setup --broker-url https://qbo-auth.mojility.ca
+qbo company connect acme-sandbox --environment sandbox
+qbo records list customer
+qbo report run profit-and-loss --from 2026-01-01 --to 2026-03-31
 ```
 
-The broker defaults to the Intuit sandbox; production use needs production
-credentials and separate owner authorization. The owner completes Intuit
-authorization. macOS uses Keychain; Linux needs
-an unlocked Secret Service and the DBus development package to build.
-See [installation and connection](book/src/connect.md) and
-[operation, disconnection and migration](book/src/operations.md).
-`qbo auth logout` clears local state without revoking Intuit authorization.
-The broker is the only way to connect. The app's client secret stays in AWS
-Secrets Manager and never reaches this machine.
+`qbo setup` prints a fingerprint that the broker must know before it accepts this
+machine. To connect a client's company, send the client a link:
 
-## Estimates and invoices
+```sh
+qbo company invite acme --environment production
+qbo company connect acme
+```
 
-`qbo document plan estimate service.json` prepares a read-only proposal.
-`qbo document review DIGEST` displays it. After owner review, separate
-`qbo document approve DIGEST` and `qbo document execute DIGEST` commands can
-create it in sandbox. Sending requires its own `plan-send`, review, approval
-and execution. No automatic email, production writes or `--yes` override exists.
-After an unknown outcome, `qbo document reconcile DIGEST --id DOCUMENT_ID`
-records what a read-only lookup confirms; nothing is retried.
-See [the input format, examples, limits and recovery procedure](book/src/sales.md).
-The first live test must use Sandbox Company CA fe63 after the owner reviews the
-exact proposal. Live sandbox creation and sending remain PENDING OWNER REVIEW. Intuit is an
-external vendor; our in-process tests verify consumer requirements.
+With more than one company connected, name the one you mean with `--company NAME`
+or `QBO_COMPANY`. The CLI never remembers a current company.
+
+- [Install and connect companies](book/src/connect.md)
+- [Read records, reports and exports](book/src/reading.md)
+- [Create and send estimates and invoices](book/src/sales.md)
+- [Errors, recovery and maintenance](book/src/operations.md)
 
 ## Verification
 
-Run every command in [.hone-gates.json](.hone-gates.json). Install
-`cargo-audit` and uv to run the security gates; the broker audit gate syncs
-its locked local `pip-audit` with uv. Tests use in-process
-HTTP/AWS doubles and an injected clock/sleeper; they do not require network
-listeners, AWS credentials or an Intuit company. Audits require registry
-and advisory database access.
+Run every command in [.hone-gates.json](.hone-gates.json). Install `cargo-audit`
+and uv for the security gates. `credential-legacy-replay` runs on Linux only.
+Tests use in-process doubles and need no network, AWS credentials, secret store
+or Intuit company. The audits need registry and advisory database access.
 
-Both Rust consumer tests and Python provider tests verify the same
-[versioned executable contract](contracts/broker-v3.json). CI runs every
-gate, identifies its contract hash and tested commit, builds docs and checks
-the runtime archive. [Application review](APPLICATION.md) distinguishes
-verified local behavior from required owner and live sandbox checks.
+The Rust consumer tests and the Python provider tests verify the same
+[executable broker contract](contracts/broker-v3.json). CI runs every gate,
+prints the contract hashes and the tested commit, builds the docs and checks the
+runtime archive. [Application status](APPLICATION.md) says what has been checked
+against live services and what has not.
 
 The [broker README](infra/qbo-auth-broker/README.md) describes packaging and
-owner-authorized deployment. The owner approved the published privacy
-policy and internal-use terms on 2026-10-19.
+deployment, which the owner runs.
 
 ## License
 

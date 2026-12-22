@@ -1,5 +1,6 @@
 # Summary
 
-- [Install and connect](connect.md)
-- [Operate and disconnect](operations.md)
-- [Review estimates and invoices](sales.md)
+- [Install and connect companies](connect.md)
+- [Read records, reports and exports](reading.md)
+- [Create and send estimates and invoices](sales.md)
+- [Errors, recovery and maintenance](operations.md)
