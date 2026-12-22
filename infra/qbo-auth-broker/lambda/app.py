@@ -1,4 +1,4 @@
-"""Private internal OAuth broker. Owner-approved internal-use policies."""
+"""OAuth broker for Mojility Connect. Only enrolled operator machines can start or use a connection."""
 import base64
 from decimal import Decimal
 import hashlib
@@ -21,7 +21,9 @@ AUTHORIZATION_ENDPOINT = "https://appcenter.intuit.com/connect/oauth2"
 TOKEN_ENDPOINT = "https://oauth.platform.intuit.com/oauth2/v1/tokens/bearer"
 REVOKE_ENDPOINT = "https://developer.api.intuit.com/v2/oauth2/tokens/revoke"
 ACCOUNTING_SCOPE = "com.intuit.quickbooks.accounting"
-CONTRACT_VERSION = "2"
+CONTRACT_VERSION = "3"
+ENVIRONMENTS = ("sandbox", "production")
+SESSION_SECONDS = {"now": 600, "invitation": 7 * 24 * 3600}
 MAX_INPUT = 16384
 HEADERS = {
     "cache-control": "no-store, no-cache, max-age=0",
@@ -32,10 +34,12 @@ HEADERS = {
     "x-qbo-contract-version": CONTRACT_VERSION,
 }
 PAGES = {
-    "/auth/success": ("Authorization complete", "Return to the CLI to finish connecting. You may close this tab."),
-    "/auth/failure": ("Authorization failed", "Return to the CLI and start login again. No authorization details are displayed here."),
+    "/auth/success": ("QuickBooks is connected", "You can close this tab. Mojility will confirm the connection with you."),
+    "/auth/failure": ("QuickBooks was not connected", "Nothing was shared with Mojility. If you used a link from us, you can open it again. If it no longer works, ask us for a new one."),
 }
 PAGES.update(json.loads((Path(__file__).parent / "pages.json").read_text()))
+INVITATION = PAGES.pop("invitation")
+INVITATION_CLOSED = PAGES.pop("invitation-closed")
 STYLES = (Path(__file__).parent / "style.css").read_text()
 table = boto3.resource("dynamodb").Table(os.environ["SESSION_TABLE"])
 secrets = boto3.client("secretsmanager")
@@ -61,21 +65,15 @@ def handler(event, _context):
         if method == "GET" and path == "/style.css":
             return {"statusCode": 200, "headers": {**HEADERS, "content-type": "text/css; charset=utf-8"}, "body": STYLES}
         if method == "GET" and path in PAGES:
-            title, message = PAGES[path]
-            if path == "/connect":
-                environment = os.environ.get("ENVIRONMENT", "sandbox")
-                if environment not in ("sandbox", "production"):
-                    raise ValueError("invalid broker environment")
-                message = message.replace("{environment}", environment)
-            return page(title, message)
+            return page(*PAGES[path])
+        if method == "GET" and path.startswith("/invite/"):
+            return invitation_page(path)
         if method == "GET" and path == "/callback":
             return oauth_callback(params)
-        if method == "POST" and path == "/sessions":
-            return create_session()
+        if method == "POST" and path in ("/sessions", "/tokens/refresh", "/tokens/revoke"):
+            return operator_request(path, event)
         if method == "GET" and path.startswith("/sessions/"):
             return poll_session(path, event)
-        if method == "POST" and path in ("/tokens/refresh", "/tokens/revoke"):
-            return token_operation(path, read_body(event))
         return response(404, {"error": "not_found"})
     except (ValueError, TypeError, KeyError, UnicodeError):
         return redirect(False) if path == "/callback" else response(400, {"error": "invalid_request"})
@@ -100,19 +98,57 @@ def valid_text(value):
     return isinstance(value, str) and 0 < len(value) <= 4096 and not any(ord(c) < 32 for c in value)
 
 
-def create_session():
-    credentials = client_credentials()
+def bearer(event):
+    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
+    authorization = headers.get("authorization", "")
+    return authorization[7:] if authorization.startswith("Bearer ") and valid_text(authorization[7:]) else None
+
+
+def operator_request(path, event):
+    """Without this check, anyone could send out a genuine link and collect the resulting tokens."""
+    key = bearer(event)
+    enrolled = [value for value in os.environ.get("OPERATOR_KEY_SHA256S", "").split(",") if re.fullmatch(r"[0-9a-f]{64}", value)]
+    if key is None or not any([hmac.compare_digest(value, sha256(key)) for value in enrolled]):
+        return response(403, {"error": "operator_key_rejected"})
+    body = read_body(event)
+    if body.get("environment") not in ENVIRONMENTS:
+        return response(400, {"error": "invalid_environment"})
+    try:
+        return create_session(body) if path == "/sessions" else token_operation(path, body)
+    except EnvironmentUnavailable:
+        return response(503, {"error": "environment_unavailable"})
+
+
+def create_session(body):
+    environment, delivery = body["environment"], body.get("delivery")
+    if delivery not in SESSION_SECONDS:
+        raise ValueError("invalid delivery")
+    credentials = client_credentials(environment)
     session_id = uuid.uuid4().hex
     state = f"{session_id}.{uuid.uuid4().hex}"
     poll_secret = uuid.uuid4().hex + uuid.uuid4().hex
-    expires_at = now() + int(os.environ.get("SESSION_TTL_SECONDS", "600"))
-    table.put_item(Item={"session_id": session_id, "state": state,
-                         "poll_secret_sha256": sha256(poll_secret), "status": "pending",
-                         "expires_at": expires_at}, ConditionExpression="attribute_not_exists(session_id)")
+    expires_at = now() + SESSION_SECONDS[delivery]
     query = urllib.parse.urlencode({"client_id": credentials["client_id"], "redirect_uri": os.environ["REDIRECT_URI"],
                                   "response_type": "code", "scope": ACCOUNTING_SCOPE, "state": state})
-    return response(201, {"session_id": session_id, "poll_secret": poll_secret,
-                          "authorization_url": f"{AUTHORIZATION_ENDPOINT}?{query}", "expires_at": expires_at})
+    authorization_url = f"{AUTHORIZATION_ENDPOINT}?{query}"
+    table.put_item(Item={"session_id": session_id, "state": state, "environment": environment, "delivery": delivery,
+                         "authorization_url": authorization_url,
+                         "poll_secret_sha256": sha256(poll_secret), "status": "pending",
+                         "expires_at": expires_at}, ConditionExpression="attribute_not_exists(session_id)")
+    created = {"session_id": session_id, "poll_secret": poll_secret,
+               "authorization_url": authorization_url, "expires_at": expires_at}
+    if delivery == "invitation":
+        created["invitation_url"] = urllib.parse.urljoin(os.environ["REDIRECT_URI"], f"/invite/{session_id}")
+    return response(201, created)
+
+
+def invitation_page(path):
+    session_id = path.removeprefix("/invite/")
+    item = get_session(session_id) if re.fullmatch(r"[0-9a-f]{32}", session_id) else None
+    # One answer for unknown, used and expired links, so the page confirms nothing to a guesser.
+    if not item or item["delivery"] != "invitation" or item["status"] != "pending" or item["expires_at"] <= now():
+        return page(*INVITATION_CLOSED, status=410)
+    return page(*INVITATION, action=("Continue to QuickBooks", item["authorization_url"]))
 
 
 def get_session(session_id):
@@ -156,13 +192,16 @@ def oauth_callback(params):
     item = get_session(state.split(".")[0])
     if not item or item["expires_at"] <= now() or not hmac.compare_digest(item["state"], state):
         return redirect(False)
+    if "error" in params and item["delivery"] == "invitation":
+        # Someone who cancels at Intuit can open the same link again.
+        return redirect(False)
     if not claim(item, "pending", "exchanging"):
         return redirect(False)
     if "error" in params or not valid_text(params.get("code")) or not re.fullmatch(r"[0-9]{1,32}", params.get("realmId", "")):
         finish(item, "failed")
         return redirect(False)
     try:
-        credentials = client_credentials()
+        credentials = client_credentials(item["environment"])
         token = exchange_token(credentials, {"grant_type": "authorization_code", "code": params["code"],
                                              "redirect_uri": os.environ["REDIRECT_URI"]})
         finish(item, "complete", token=token, realm_id=params["realmId"],
@@ -177,13 +216,9 @@ def poll_session(path, event):
     session_id = path.removeprefix("/sessions/")
     if not re.fullmatch(r"[0-9a-f]{32}", session_id):
         raise ValueError("invalid session")
-    headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
-    authorization = headers.get("authorization", "")
-    # v1 query credentials are deliberately rejected: URLs leak into access logs.
-    if (event.get("queryStringParameters") or {}).get("poll_secret") is not None or not authorization.startswith("Bearer "):
-        return response(403, {"error": "invalid_poll_secret"})
-    poll_secret = authorization[7:]
-    if not valid_text(poll_secret):
+    poll_secret = bearer(event)
+    # Query credentials are deliberately rejected: URLs leak into access logs.
+    if poll_secret is None or (event.get("queryStringParameters") or {}).get("poll_secret") is not None:
         return response(403, {"error": "invalid_poll_secret"})
     item = get_session(session_id)
     if not item:
@@ -201,7 +236,7 @@ def poll_session(path, event):
     if isinstance(expiry, Decimal) and expiry == expiry.to_integral_value():
         token = {**token, "expires_in": int(expiry)}
     payload = {**token, "realm_id": item.get("realm_id"), "client_id": item.get("client_id"),
-               "redirect_uri": item.get("redirect_uri"), "environment": os.environ.get("ENVIRONMENT", "production")}
+               "redirect_uri": item.get("redirect_uri"), "environment": item["environment"]}
     delivered = response(200, payload)
     if item["status"] != "complete" or not claim(item, "complete", "delivered"):
         return response(409, {"error": "session_consumed"})
@@ -221,7 +256,7 @@ def token_operation(path, body):
     if not valid_text(token):
         return response(400, {"error": "invalid_refresh_token"})
     try:
-        credentials = client_credentials()
+        credentials = client_credentials(body["environment"])
         if path == "/tokens/revoke":
             upstream(credentials, REVOKE_ENDPOINT, {"token": token}, json_body=True)
             return response(200, {"status": "revoked"})
@@ -231,14 +266,21 @@ def token_operation(path, body):
         if path == "/tokens/refresh":
             return response(401, {"error": "reconnect_required"})
         return response(502, {"error": "revoke_failed"})
+    except EnvironmentUnavailable:
+        raise
     except Exception:
         return response(502, {"error": "revoke_failed" if path.endswith("revoke") else "refresh_failed"})
 
 
-def client_credentials():
-    value = json.loads(secrets.get_secret_value(SecretId=os.environ["CLIENT_SECRET_ID"])["SecretString"])
+class EnvironmentUnavailable(Exception):
+    """No Intuit keys are stored for this environment yet."""
+
+
+def client_credentials(environment):
+    secret_id = os.environ[f"{environment.upper()}_SECRET_ID"]
+    value = json.loads(secrets.get_secret_value(SecretId=secret_id)["SecretString"])
     if not all(valid_text(value.get(key)) and value[key] != "replace-me" for key in ("client_id", "client_secret")):
-        raise ValueError("credentials unavailable")
+        raise EnvironmentUnavailable()
     return value
 
 
@@ -301,10 +343,13 @@ def response(status, payload):
     return {"statusCode": status, "headers": {**HEADERS, "content-type": "application/json"}, "body": json.dumps(payload)}
 
 
-def page(title, message):
+def page(title, message, action=None, status=200):
     paragraphs = "".join(f"<p>{html.escape(part)}</p>" for part in message.split("\n\n"))
-    body = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)} | Mojility</title><link rel="stylesheet" href="/style.css"></head><body><header><a href="/">Mojility</a><span>Private QuickBooks tools</span></header><main><h1>{html.escape(title)}</h1>{paragraphs}</main><footer><nav><a href="/">Home</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/connect">Connect</a><a href="/disconnect">Disconnect</a></nav><p>Support: <a href="mailto:info@mojility.ca">info@mojility.ca</a></p></footer></body></html>'''
-    return {"statusCode": 200, "headers": {**HEADERS, "content-type": "text/html; charset=utf-8"}, "body": body}
+    if action:
+        label, url = action
+        paragraphs += f'<p><a class="action" href="{html.escape(url)}">{html.escape(label)}</a></p>'
+    body = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)} | Mojility</title><link rel="stylesheet" href="/style.css"></head><body><header><a href="/">Mojility</a><span>Mojility Connect</span></header><main><h1>{html.escape(title)}</h1>{paragraphs}</main><footer><nav><a href="/">Home</a><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/connect">Connect</a><a href="/disconnect">Disconnect</a></nav><p>Support: <a href="mailto:info@mojility.ca">info@mojility.ca</a></p></footer></body></html>'''
+    return {"statusCode": status, "headers": {**HEADERS, "content-type": "text/html; charset=utf-8"}, "body": body}
 
 
 def redirect(success):

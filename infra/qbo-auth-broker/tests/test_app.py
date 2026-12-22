@@ -1,4 +1,5 @@
 """In-process provider verification and OAuth behavior tests; no AWS/network."""
+import base64
 import copy
 import hashlib
 import importlib.util
@@ -14,9 +15,11 @@ from unittest.mock import patch
 from boto3.dynamodb.types import TypeSerializer, TypeDeserializer
 
 ROOT = Path(__file__).resolve().parents[3]
-CONTRACT = ROOT / "contracts/broker-v2.json"
+CONTRACT = ROOT / "contracts/broker-v3.json"
 SID = "a" * 32
 STATE = SID + "." + "b" * 32
+OPERATOR = {"Authorization": "Bearer test-operator-placeholder"}
+AUTHORIZATION_URL = "https://appcenter.intuit.com/connect/oauth2?client_id=test-client&state=" + STATE
 TOKEN = {"access_token": "test-access-placeholder", "refresh_token": "test-refresh-placeholder", "expires_in": 3600}
 
 
@@ -60,8 +63,11 @@ class Table:
 
 
 class Secrets:
-    def get_secret_value(self, **kwargs):
-        return {"SecretString": json.dumps({"client_id": "test-client", "client_secret": "test-client-placeholder"})}
+    """Sandbox keys are stored; production still holds the template's placeholder."""
+    def get_secret_value(self, SecretId):
+        value = {"sandbox-secret": {"client_id": "test-client", "client_secret": "test-client-placeholder"},
+                 "production-secret": {"client_id": "replace-me", "client_secret": "replace-me"}}[SecretId]
+        return {"SecretString": json.dumps(value)}
 
 
 def load_app():
@@ -85,7 +91,8 @@ class BrokerTests(unittest.TestCase):
     def setUp(self):
         app.table = Table()
         app.now = lambda: 1000
-        self.env = patch.dict(os.environ, {"CLIENT_SECRET_ID": "test", "REDIRECT_URI": "https://broker.invalid/callback", "ENVIRONMENT": "sandbox", "SESSION_TTL_SECONDS": "600"})
+        self.env = patch.dict(os.environ, {"SANDBOX_SECRET_ID": "sandbox-secret", "PRODUCTION_SECRET_ID": "production-secret", "REDIRECT_URI": "https://broker.invalid/callback",
+                                           "OPERATOR_KEY_SHA256S": "0" * 64 + "," + hashlib.sha256(b"test-operator-placeholder").hexdigest()})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.http = patch.object(app, "open_http", self.reply)
@@ -111,13 +118,13 @@ class BrokerTests(unittest.TestCase):
             def read(self, limit): return data[:limit]
         return Reply()
 
-    def seed(self, status="pending"):
+    def seed(self, status="pending", delivery="now"):
         if status == "missing": return
         app.table.items[SID] = dict(session_id=SID, state=STATE, poll_secret_sha256=app.sha256("test-poll-placeholder"),
-                                   status="complete" if status == "legacy" else status, expires_at=1000 if status == "expired" else 1600,
-                                   token=copy.deepcopy(TOKEN), realm_id="123")
-        if status != "legacy":
-            app.table.items[SID].update(client_id="test-client", redirect_uri="https://broker.invalid/callback")
+                                   environment="sandbox", delivery=delivery, authorization_url=AUTHORIZATION_URL,
+                                   status=status, expires_at=1000 if status == "expired" else 1600,
+                                   token=copy.deepcopy(TOKEN), realm_id="123",
+                                   client_id="test-client", redirect_uri="https://broker.invalid/callback")
 
     def event(self, method, path, **kwargs):
         return dict(requestContext={"http": {"method": method}}, rawPath=path, **kwargs)
@@ -128,17 +135,66 @@ class BrokerTests(unittest.TestCase):
     def poll(self):
         return app.handler(self.event("GET", "/sessions/" + SID, headers={"Authorization": "Bearer test-poll-placeholder"}), None)
 
-    def test_connect_instructions_match_deployed_environment(self):
-        for environment in ("sandbox", "production"):
-            with self.subTest(environment=environment), patch.dict(os.environ, {"ENVIRONMENT": environment}):
-                result = app.handler(self.event("GET", "/connect"), None)
-                self.assertEqual(result["statusCode"], 200)
-                self.assertIn("--environment " + environment, result["body"])
-                self.assertNotIn("{environment}", result["body"])
+    def post(self, path, headers=OPERATOR, **body):
+        return app.handler(self.event("POST", path, headers=headers, body=json.dumps({"environment": "sandbox", **body})), None)
+
+    def test_only_enrolled_operators_reach_intuit_or_create_links(self):
+        for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic test-operator-placeholder"}):
+            for path in ("/sessions", "/tokens/refresh", "/tokens/revoke"):
+                with self.subTest(path=path, headers=headers):
+                    self.assertEqual(self.post(path, headers, delivery="invitation", refresh_token="test")["statusCode"], 403)
+        with patch.dict(os.environ, {"OPERATOR_KEY_SHA256S": ""}):
+            self.assertEqual(self.post("/sessions", delivery="now")["statusCode"], 403)
+        self.assertFalse(app.table.items)
+        self.assertFalse(self.calls)
+
+    def test_each_environment_uses_its_own_keys(self):
+        live = {"client_id": "live-client", "client_secret": "live-placeholder"}
+        class BothConfigured(Secrets):
+            def get_secret_value(self, SecretId):
+                return {"SecretString": json.dumps(live)} if SecretId == "production-secret" else super().get_secret_value(SecretId)
+        with patch.object(app, "secrets", BothConfigured()):
+            for environment, client in (("sandbox", "test-client"), ("production", "live-client")):
+                created = json.loads(self.post("/sessions", environment=environment, delivery="now")["body"])
+                self.assertIn("client_id=" + client, created["authorization_url"])
+                self.assertEqual(app.table.items[created["session_id"]]["environment"], environment)
+                self.post("/tokens/refresh", environment=environment, refresh_token="test")
+                basic = base64.b64decode(self.calls[-1].get_header("Authorization").removeprefix("Basic ")).decode()
+                self.assertTrue(basic.startswith(client + ":"))
+
+    def test_client_opens_link_approves_and_operator_collects_days_later(self):
+        self.seed(delivery="invitation")
+        app.table.items[SID]["expires_at"] = 1000 + 7 * 24 * 3600
+        invitation = app.handler(self.event("GET", "/invite/" + SID), None)
+        self.assertEqual(invitation["statusCode"], 200)
+        self.assertIn('href="' + AUTHORIZATION_URL.replace("&", "&amp;") + '"', invitation["body"])
+        self.assertIn("primary admin", invitation["body"])
+        self.assert_security(invitation)
+        # Cancelling at Intuit leaves the same link usable.
+        self.assertEqual(self.callback(error="access_denied")["headers"]["location"], "/auth/failure")
+        self.assertEqual(app.table.items[SID]["status"], "pending")
+        self.assertEqual(self.callback()["headers"]["location"], "/auth/success")
+        self.assertEqual(app.handler(self.event("GET", "/invite/" + SID), None)["statusCode"], 410)
+        app.now = lambda: 1000 + 3 * 24 * 3600
+        delivered = json.loads(self.poll()["body"])
+        self.assertEqual((delivered["realm_id"], delivered["environment"]), ("123", "sandbox"))
+        self.assertEqual(self.poll()["statusCode"], 404)
+
+    def test_closed_links_look_identical_and_never_offer_authorization(self):
+        bodies = set()
+        for status, delivery in (("missing", "invitation"), ("expired", "invitation"), ("complete", "invitation"), ("pending", "now")):
+            app.table = Table()
+            self.seed(status, delivery)
+            result = app.handler(self.event("GET", "/invite/" + SID), None)
+            self.assertEqual(result["statusCode"], 410)
+            bodies.add(result["body"])
+        bodies.add(app.handler(self.event("GET", "/invite/not-a-session"), None)["body"])
+        self.assertEqual(len(bodies), 1)
+        self.assertNotIn("appcenter.intuit.com", bodies.pop())
 
     def test_shared_provider_contracts(self):
         contract = json.loads(CONTRACT.read_text())
-        self.assertEqual(contract["version"], "qbo-broker-v2")
+        self.assertEqual(contract["version"], "qbo-broker-v3")
         print("Provider contract sha256=" + hashlib.sha256(CONTRACT.read_bytes()).hexdigest())
         for case in contract["cases"]:
             with self.subTest(case=case["name"]):
@@ -202,7 +258,7 @@ class BrokerTests(unittest.TestCase):
 
     def test_refresh_and_revoke_wire_format_and_validation(self):
         for path in ("/tokens/refresh", "/tokens/revoke"):
-            result = app.handler(self.event("POST", path, body=json.dumps({"refresh_token": TOKEN["refresh_token"]})), None)
+            result = self.post(path, refresh_token=TOKEN["refresh_token"])
             self.assertEqual(result["statusCode"], 200)
             request = self.calls[-1]
             self.assertTrue(request.get_header("Authorization").startswith("Basic "))
@@ -213,11 +269,11 @@ class BrokerTests(unittest.TestCase):
                 self.assertIn(b"grant_type=refresh_token", request.data)
         for token in ({}, {"access_token": "x", "refresh_token": "y", "expires_in": -1}, {**TOKEN, "expires_in": True}):
             self.upstream_token = token
-            self.assertEqual(app.handler(self.event("POST", "/tokens/refresh", body=json.dumps({"refresh_token": "test"})), None)["statusCode"], 502)
+            self.assertEqual(self.post("/tokens/refresh", refresh_token="test")["statusCode"], 502)
 
     def test_rejected_refresh_token_requires_reconnect_without_leaking_upstream(self):
         self.failure = "invalid_grant"
-        result = app.handler(self.event("POST", "/tokens/refresh", body=json.dumps({"refresh_token": "test"})), None)
+        result = self.post("/tokens/refresh", refresh_token="test")
         self.assertEqual(result["statusCode"], 401)
         self.assertEqual(json.loads(result["body"]), {"error": "reconnect_required"})
         self.assert_security(result)
@@ -230,7 +286,7 @@ class BrokerTests(unittest.TestCase):
             raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, body)
         with patch.object(app, "open_http", rejected):
             for path, error in (("/tokens/refresh", "refresh_failed"), ("/tokens/revoke", "revoke_failed")):
-                result = app.handler(self.event("POST", path, body=json.dumps({"refresh_token": "test"})), None)
+                result = self.post(path, refresh_token="test")
                 self.assertEqual((result["statusCode"], json.loads(result["body"])), (502, {"error": error}))
                 self.assert_security(result)
         # Broker client credentials failing is an operator problem, never a reason to reconnect blindly.
@@ -241,13 +297,13 @@ class BrokerTests(unittest.TestCase):
             result = app.handler(self.event("GET", path), None)
             self.assertEqual(result["statusCode"], 200)
             self.assert_security(result)
-        for body in ("{", "[]", "null", "x" * (app.MAX_INPUT+1), '{"refresh_token":42}'):
-            result = app.handler(self.event("POST", "/tokens/refresh", body=body), None)
+        for body in ("{", "[]", "null", "x" * (app.MAX_INPUT+1), '{"environment":"sandbox","refresh_token":42}'):
+            result = app.handler(self.event("POST", "/tokens/refresh", headers=OPERATOR, body=body), None)
             self.assertEqual(result["statusCode"], 400)
             self.assert_security(result)
         result = app.handler(self.event("GET", "/callback", rawQueryString="state=a&state=b"), None)
         self.assertEqual(result["headers"]["location"], "/auth/failure")
-        self.assertEqual(app.handler(self.event("POST", "/tokens/revoke", body="!!!", isBase64Encoded=True), None)["statusCode"], 400)
+        self.assertEqual(app.handler(self.event("POST", "/tokens/revoke", headers=OPERATOR, body="!!!", isBase64Encoded=True), None)["statusCode"], 400)
 
     def test_oversized_or_malformed_callback_input_never_exchanges(self):
         # Oversized values are rejected before lookup; well-formed state with bad

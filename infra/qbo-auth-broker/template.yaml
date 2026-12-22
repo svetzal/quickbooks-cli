@@ -1,12 +1,11 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: QuickBooks Online OAuth broker for the Mojility qbo CLI.
+Description: QuickBooks Online OAuth broker for Mojility Connect and the qbo CLI.
 
 Parameters:
-  QboEnvironment:
+  OperatorKeySha256s:
     Type: String
-    Default: sandbox
-    AllowedValues: [sandbox, production]
-    Description: Match this environment to the Intuit credentials in Secrets Manager.
+    AllowedPattern: "^[0-9a-f]{64}(,[0-9a-f]{64})*$"
+    Description: Comma-separated SHA-256 fingerprints of the operator keys that may use this broker. qbo setup prints one.
   AppName:
     Type: String
     Default: qbo-auth-broker
@@ -23,18 +22,28 @@ Parameters:
   LambdaCodeS3Key:
     Type: String
     Description: S3 key for the packaged Lambda zip.
-  SessionTtlSeconds:
-    Type: Number
-    Default: 600
-    MinValue: 60
-    MaxValue: 3600
 
 Resources:
+  # Holds the retired gilt app's keys. The broker no longer reads it. Remove it when gilt is deleted.
   ClientCredentialsSecret:
     Type: AWS::SecretsManager::Secret
     Properties:
       Name: !Sub "${AppName}/intuit-client-credentials"
       Description: Intuit OAuth client ID and client secret JSON for the configured QboEnvironment.
+      SecretString: '{"client_id":"replace-me","client_secret":"replace-me"}'
+
+  SandboxCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AppName}/mojility-connect/sandbox"
+      Description: Mojility Connect development client ID and client secret JSON, for sandbox companies.
+      SecretString: '{"client_id":"replace-me","client_secret":"replace-me"}'
+
+  ProductionCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${AppName}/mojility-connect/production"
+      Description: Mojility Connect production client ID and client secret JSON, for live companies.
       SecretString: '{"client_id":"replace-me","client_secret":"replace-me"}'
 
   SessionTable:
@@ -80,7 +89,9 @@ Resources:
               - Effect: Allow
                 Action:
                   - secretsmanager:GetSecretValue
-                Resource: !Ref ClientCredentialsSecret
+                Resource:
+                  - !Ref SandboxCredentialsSecret
+                  - !Ref ProductionCredentialsSecret
 
   BrokerFunction:
     Type: AWS::Lambda::Function
@@ -98,11 +109,11 @@ Resources:
         S3Key: !Ref LambdaCodeS3Key
       Environment:
         Variables:
-          CLIENT_SECRET_ID: !Ref ClientCredentialsSecret
-          ENVIRONMENT: !Ref QboEnvironment
+          SANDBOX_SECRET_ID: !Ref SandboxCredentialsSecret
+          PRODUCTION_SECRET_ID: !Ref ProductionCredentialsSecret
+          OPERATOR_KEY_SHA256S: !Ref OperatorKeySha256s
           REDIRECT_URI: !Sub "https://${AuthDomainName}/callback"
           SESSION_TABLE: !Ref SessionTable
-          SESSION_TTL_SECONDS: !Ref SessionTtlSeconds
 
   BrokerApi:
     Type: AWS::ApiGatewayV2::Api
@@ -187,14 +198,17 @@ Resources:
 
 Outputs:
   BrokerBaseUrl:
-    Description: Pass this to qbo auth login --broker-url.
+    Description: Pass this to qbo setup --broker-url.
     Value: !Sub "https://${AuthDomainName}"
   ExecuteApiBaseUrl:
     Description: Generated API Gateway URL, useful for diagnostics.
     Value: !Sub "https://${BrokerApi}.execute-api.${AWS::Region}.amazonaws.com"
   IntuitRedirectUri:
-    Description: Register this exact URI in the Intuit Developer redirect URIs for the configured QboEnvironment.
+    Description: Register this exact URI in Intuit Developer for both development and production.
     Value: !Sub "https://${AuthDomainName}/callback"
-  ClientCredentialsSecretName:
-    Description: The owner sets client_id and client_secret for the configured QboEnvironment through an approved secure interface.
-    Value: !Ref ClientCredentialsSecret
+  SandboxCredentialsSecretName:
+    Description: The owner sets client_id and client_secret from the Mojility Connect development keys.
+    Value: !Ref SandboxCredentialsSecret
+  ProductionCredentialsSecretName:
+    Description: The owner sets client_id and client_secret from the Mojility Connect production keys.
+    Value: !Ref ProductionCredentialsSecret

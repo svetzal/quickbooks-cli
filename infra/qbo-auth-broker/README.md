@@ -1,10 +1,10 @@
 # QBO Auth Broker
 
-Private OAuth broker for Mojility Inc.'s internal QuickBooks CLI. The AWS
-stack targets ca-central-1: API Gateway, Python 3.12 Lambda, DynamoDB TTL
-sessions, Secrets Manager, ACM and an existing Route 53 zone. The broker
-handles OAuth code exchange, refresh and revocation. It does not call
-accounting APIs, process payments or train AI models.
+OAuth broker for Mojility Connect. It connects QuickBooks companies, Mojility's
+own and its clients', to the `qbo` CLI. The AWS stack is in ca-central-1: API
+Gateway, Python 3.12 Lambda, DynamoDB TTL sessions, Secrets Manager, ACM and an
+existing Route 53 zone. The broker handles OAuth code exchange, refresh and
+revocation. It does not call accounting APIs, process payments or train AI models.
 
 ## Verify and package
 
@@ -38,9 +38,10 @@ on these tests.
 Review `template.yaml` and configure non-secret `deploy.env` values for
 `AWS_REGION=ca-central-1`, `STACK_NAME`, `AUTH_DOMAIN_NAME`,
 `EXISTING_HOSTED_ZONE_ID`, `LAMBDA_CODE_S3_BUCKET` and `LAMBDA_CODE_S3_KEY`.
-Optionally set `QBO_ENVIRONMENT` to `sandbox` (the default) or `production`.
-The script stops if `AWS_REGION` is not `ca-central-1` or if
-`QBO_ENVIRONMENT` has another value.
+Set `OPERATOR_KEY_SHA256S` to the fingerprint that `qbo setup` prints on each
+Mac that may use the broker, separated by commas. Remove a fingerprint and
+deploy again to lock a machine out. The script stops if `AWS_REGION` is not
+`ca-central-1`.
 Then, only after review and explicit authorization, the owner can run:
 
 ```sh
@@ -52,7 +53,9 @@ as part of autonomous checks. Register the exact broker `/callback` HTTPS
 URI with Intuit. Manage the client ID/client secret JSON only through AWS
 Secrets Manager using an approved secure interface. Never pass secret JSON
 in command arguments, environment files, logs or documentation. The template
-creates a placeholder secret; the owner configures real credentials.
+creates one placeholder secret for sandbox and one for production. A request for
+an environment that still has the placeholder gets HTTP 503
+`environment_unavailable`; the other environment keeps working.
 
 Keep API Gateway/Lambda access and diagnostic logs free of authorization
 headers, query strings, request/response bodies and events. Callback queries
@@ -66,28 +69,30 @@ live use; this change does not assert they were externally verified.
 
 ## Page content status
 
-`lambda/app.py` serves the owner-approved copy in `lambda/pages.json`.
-The owner approved publication, the support contact and provider no-training
-settings on 2026-10-19. Further policy changes still require owner review.
+`lambda/app.py` serves `lambda/pages.json`. The current text covers client use
+and is a draft. The owner must approve it before it is deployed.
 The deployment uses a content-addressed S3 key so a code change updates Lambda.
 The audit checks every pinned transitive runtime dependency exported from
 `uv.lock`; it skips dependency resolution because the export is complete.
 
-## Routes and migration
+## Routes
 
 Public GET routes: `/`, `/privacy`, `/terms`, `/connect`, `/disconnect`,
-`/auth/success`, `/auth/failure`. Callback GET `/callback` always returns a
+`/launch`, `/auth/success`, `/auth/failure`. GET `/callback` always returns a
 302 to a clean result route. All application responses set no-store/no-cache,
 no-referrer, nosniff and a restrictive CSP.
 
+GET `/invite/{session}` is the page a client opens. It explains the request and
+links to Intuit. An invitation lasts 7 days. Cancelling at Intuit leaves the link
+usable. Unknown, used and expired links all return the same HTTP 410 page.
+
 API routes: POST `/sessions`, GET `/sessions/{id}`, POST `/tokens/refresh`,
-POST `/tokens/revoke`. Token operations accept `refresh_token` in a JSON
-body. Polling requires `Authorization: Bearer <poll secret>`. Version 1
-query-string polling is deliberately rejected: update the CLI and restart
-login. There is no query-secret fallback. See
-[the executable v2 contract](../../contracts/broker-v2.json), verified by
-both sides in this repository's gates, and the
-[migration guide](../../book/src/operations.md).
+POST `/tokens/revoke`. Every POST needs `Authorization: Bearer <operator key>`
+and an `environment` in its JSON body. Without the operator key anyone could
+send a client a genuine link and collect the tokens. The broker stores only the
+key's SHA-256 fingerprint. Polling uses the session's own poll secret as the
+bearer value. See [the executable v3 contract](../../contracts/broker-v3.json),
+verified by both sides in this repository's gates.
 
 Conditional DynamoDB claims block duplicate code exchange and token
 delivery. Expiry is checked independently of TTL cleanup. A claim followed

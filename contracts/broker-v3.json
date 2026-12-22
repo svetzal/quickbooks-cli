@@ -1,0 +1,478 @@
+{
+  "version": "qbo-broker-v3",
+  "previous_version": "v2 is rejected: POST requests need an enrolled operator key and an explicit environment",
+  "cases": [
+    {
+      "name": "create",
+      "operation": "create",
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "authorization": "Bearer test-operator-placeholder"
+        },
+        "body": {
+          "environment": "sandbox",
+          "delivery": "now"
+        }
+      },
+      "response": {
+        "status": 201,
+        "body": {
+          "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "poll_secret": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "authorization_url": "https://appcenter.intuit.com/connect/oauth2?client_id=test-client&redirect_uri=https%3A%2F%2Fbroker.invalid%2Fcallback&response_type=code&scope=com.intuit.quickbooks.accounting&state=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "expires_at": 1600
+        }
+      }
+    },
+    {
+      "name": "create-invitation",
+      "operation": "create",
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "authorization": "Bearer test-operator-placeholder"
+        },
+        "body": {
+          "environment": "sandbox",
+          "delivery": "invitation"
+        }
+      },
+      "response": {
+        "status": 201,
+        "body": {
+          "session_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "poll_secret": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "authorization_url": "https://appcenter.intuit.com/connect/oauth2?client_id=test-client&redirect_uri=https%3A%2F%2Fbroker.invalid%2Fcallback&response_type=code&scope=com.intuit.quickbooks.accounting&state=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "expires_at": 605800,
+          "invitation_url": "https://broker.invalid/invite/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      }
+    },
+    {
+      "name": "create-unknown-environment",
+      "operation": "invalid-create",
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "authorization": "Bearer test-operator-placeholder"
+        },
+        "body": {
+          "environment": "staging",
+          "delivery": "now"
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "error": "invalid_environment"
+        }
+      }
+    },
+    {
+      "name": "create-environment-not-configured",
+      "operation": "create",
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "authorization": "Bearer test-operator-placeholder"
+        },
+        "body": {
+          "environment": "production",
+          "delivery": "now"
+        }
+      },
+      "response": {
+        "status": 503,
+        "body": {
+          "error": "environment_unavailable"
+        }
+      }
+    },
+    {
+      "name": "create-unknown-operator",
+      "operation": "create",
+      "request": {
+        "method": "POST",
+        "path": "/sessions",
+        "headers": {
+          "authorization": "Bearer wrong-placeholder"
+        },
+        "body": {
+          "environment": "sandbox",
+          "delivery": "now"
+        }
+      },
+      "response": {
+        "status": 403,
+        "body": {
+          "error": "operator_key_rejected"
+        }
+      }
+    },
+    {
+      "name": "pending",
+      "operation": "poll",
+      "request": {
+        "method": "GET",
+        "path": "/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headers": {
+          "authorization": "Bearer test-poll-placeholder"
+        }
+      },
+      "response": {
+        "status": 202,
+        "body": {
+          "status": "pending"
+        }
+      },
+      "seed": "pending"
+    },
+    {
+      "name": "exchanging",
+      "operation": "poll",
+      "request": {
+        "method": "GET",
+        "path": "/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headers": {
+          "authorization": "Bearer test-poll-placeholder"
+        }
+      },
+      "response": {
+        "status": 202,
+        "body": {
+          "status": "pending"
+        }
+      },
+      "seed": "exchanging"
+    },
+    {
+      "name": "delivery",
+      "operation": "poll",
+      "request": {
+        "method": "GET",
+        "path": "/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headers": {
+          "authorization": "Bearer test-poll-placeholder"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "access_token": "test-access-placeholder",
+          "refresh_token": "test-refresh-placeholder",
+          "expires_in": 3600,
+          "realm_id": "123",
+          "client_id": "test-client",
+          "redirect_uri": "https://broker.invalid/callback",
+          "environment": "sandbox"
+        }
+      },
+      "seed": "complete"
+    },
+    {
+      "name": "failed",
+      "operation": "poll",
+      "request": {
+        "method": "GET",
+        "path": "/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headers": {
+          "authorization": "Bearer test-poll-placeholder"
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "error": "authorization_failed"
+        }
+      },
+      "seed": "failed"
+    },
+    {
+      "name": "consumed",
+      "operation": "poll",
+      "request": {
+        "method": "GET",
+        "path": "/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headers": {
+          "authorization": "Bearer test-poll-placeholder"
+        }
+      },
+      "response": {
+        "status": 409,
+        "body": {
+          "error": "session_consumed"
+        }
+      },
+      "seed": "delivered"
+    },
+    {
+      "name": "expired",
+      "operation": "poll",
+      "request": {
+        "method": "GET",
+        "path": "/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headers": {
+          "authorization": "Bearer test-poll-placeholder"
+        }
+      },
+      "response": {
+        "status": 410,
+        "body": {
+          "error": "session_expired"
+        }
+      },
+      "seed": "expired"
+    },
+    {
+      "name": "missing",
+      "operation": "poll",
+      "request": {
+        "method": "GET",
+        "path": "/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headers": {
+          "authorization": "Bearer test-poll-placeholder"
+        }
+      },
+      "response": {
+        "status": 404,
+        "body": {
+          "error": "session_not_found"
+        }
+      },
+      "seed": "missing"
+    },
+    {
+      "name": "bad-poll-secret",
+      "operation": "poll",
+      "request": {
+        "method": "GET",
+        "path": "/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "headers": {
+          "authorization": "Bearer wrong-placeholder"
+        }
+      },
+      "response": {
+        "status": 403,
+        "body": {
+          "error": "invalid_poll_secret"
+        }
+      },
+      "seed": "pending"
+    },
+    {
+      "name": "v1-query-rejected",
+      "operation": "legacy-poll",
+      "request": {
+        "method": "GET",
+        "path": "/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "query": {
+          "poll_secret": "test-poll-placeholder"
+        }
+      },
+      "response": {
+        "status": 403,
+        "body": {
+          "error": "invalid_poll_secret"
+        }
+      },
+      "seed": "pending"
+    },
+    {
+      "name": "refresh",
+      "operation": "refresh",
+      "request": {
+        "method": "POST",
+        "path": "/tokens/refresh",
+        "body": {
+          "environment": "sandbox",
+          "refresh_token": "test-refresh-placeholder"
+        },
+        "headers": {
+          "authorization": "Bearer test-operator-placeholder"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "access_token": "test-access-placeholder",
+          "refresh_token": "test-refresh-placeholder",
+          "expires_in": 3600
+        }
+      }
+    },
+    {
+      "name": "refresh-upstream-failure",
+      "operation": "refresh",
+      "request": {
+        "method": "POST",
+        "path": "/tokens/refresh",
+        "body": {
+          "environment": "sandbox",
+          "refresh_token": "test-refresh-placeholder"
+        },
+        "headers": {
+          "authorization": "Bearer test-operator-placeholder"
+        }
+      },
+      "response": {
+        "status": 502,
+        "body": {
+          "error": "refresh_failed"
+        }
+      },
+      "upstream_failure": true
+    },
+    {
+      "name": "refresh-reauthorization-required",
+      "operation": "refresh",
+      "request": {
+        "method": "POST",
+        "path": "/tokens/refresh",
+        "body": {
+          "environment": "sandbox",
+          "refresh_token": "test-refresh-placeholder"
+        },
+        "headers": {
+          "authorization": "Bearer test-operator-placeholder"
+        }
+      },
+      "response": {
+        "status": 401,
+        "body": {
+          "error": "reconnect_required"
+        }
+      },
+      "upstream_failure": "invalid_grant"
+    },
+    {
+      "name": "refresh-unknown-operator",
+      "operation": "refresh",
+      "request": {
+        "method": "POST",
+        "path": "/tokens/refresh",
+        "headers": {
+          "authorization": "Bearer wrong-placeholder"
+        },
+        "body": {
+          "environment": "sandbox",
+          "refresh_token": "test-refresh-placeholder"
+        }
+      },
+      "response": {
+        "status": 403,
+        "body": {
+          "error": "operator_key_rejected"
+        }
+      }
+    },
+    {
+      "name": "refresh-missing-token",
+      "operation": "invalid-refresh",
+      "request": {
+        "method": "POST",
+        "path": "/tokens/refresh",
+        "body": {
+          "environment": "sandbox"
+        },
+        "headers": {
+          "authorization": "Bearer test-operator-placeholder"
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "error": "invalid_refresh_token"
+        }
+      }
+    },
+    {
+      "name": "revoke",
+      "operation": "revoke",
+      "request": {
+        "method": "POST",
+        "path": "/tokens/revoke",
+        "body": {
+          "environment": "sandbox",
+          "refresh_token": "test-refresh-placeholder"
+        },
+        "headers": {
+          "authorization": "Bearer test-operator-placeholder"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "status": "revoked"
+        }
+      }
+    },
+    {
+      "name": "revoke-upstream-failure",
+      "operation": "revoke",
+      "request": {
+        "method": "POST",
+        "path": "/tokens/revoke",
+        "body": {
+          "environment": "sandbox",
+          "refresh_token": "test-refresh-placeholder"
+        },
+        "headers": {
+          "authorization": "Bearer test-operator-placeholder"
+        }
+      },
+      "response": {
+        "status": 502,
+        "body": {
+          "error": "revoke_failed"
+        }
+      },
+      "upstream_failure": true
+    },
+    {
+      "name": "revoke-missing-token",
+      "operation": "invalid-revoke",
+      "request": {
+        "method": "POST",
+        "path": "/tokens/revoke",
+        "body": {
+          "environment": "sandbox"
+        },
+        "headers": {
+          "authorization": "Bearer test-operator-placeholder"
+        }
+      },
+      "response": {
+        "status": 400,
+        "body": {
+          "error": "invalid_refresh_token"
+        }
+      }
+    },
+    {
+      "name": "revoke-unknown-operator",
+      "operation": "revoke",
+      "request": {
+        "method": "POST",
+        "path": "/tokens/revoke",
+        "headers": {
+          "authorization": "Bearer wrong-placeholder"
+        },
+        "body": {
+          "environment": "sandbox",
+          "refresh_token": "test-refresh-placeholder"
+        }
+      },
+      "response": {
+        "status": 403,
+        "body": {
+          "error": "operator_key_rejected"
+        }
+      }
+    }
+  ]
+}
