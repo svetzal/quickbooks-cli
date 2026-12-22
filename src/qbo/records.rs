@@ -568,9 +568,7 @@ fn scalar(value: &Value) -> String {
 
 /// One line, however long, without control characters.
 fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+    text.replace(char::is_control, " ")
 }
 
 /// A whole record as indented lines. Empty fields are left out; `--json` has them.

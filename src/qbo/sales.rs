@@ -1,4 +1,4 @@
-//! Narrow, reviewed Canadian service sales. Preparation only reads.
+//! A narrow set of Canadian service sales. Preparation only reads.
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -264,7 +264,7 @@ impl Proposal {
         }
     }
 
-    /// Human-readable exact proposal, ending with its approval digest.
+    /// Human-readable exact proposal, ending with its digest.
     pub fn display(&self) -> Result<String> {
         display::render(self, &self.digest()?)
     }

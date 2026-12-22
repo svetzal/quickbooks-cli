@@ -258,10 +258,10 @@ fn identity(out: &mut String, p: &Proposal) -> Result<()> {
     Ok(())
 }
 
-/// Strings verbatim, numbers in their recorded decimal form, absent as "none".
+/// Strings without control characters, which could disguise a proposal; numbers in their recorded decimal form, absent as "none".
 fn show(v: &Value) -> String {
     match v {
-        Value::String(s) => s.clone(),
+        Value::String(s) => s.replace(char::is_control, " "),
         Value::Null => "none".into(),
         other => other.to_string(),
     }

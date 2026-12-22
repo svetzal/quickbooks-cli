@@ -1,3 +1,7 @@
+//! The command line. Doc comments here are the `--help` text, where `[Mutates]`
+//! marks a command that changes something and is not a link.
+#![allow(rustdoc::broken_intra_doc_links)]
+
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
