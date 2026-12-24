@@ -1,6 +1,6 @@
-boto3==1.45.7
+boto3==1.45.8
     # via mojility-qbo-auth-broker
-botocore==1.45.7
+botocore==1.45.8
     # via
     #   boto3
     #   s3transfer
