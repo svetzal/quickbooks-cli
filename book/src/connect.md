@@ -6,7 +6,7 @@ hyphens, with 40 characters at most.
 
 ## Install
 
-Build with Rust 2024 tooling. CI uses Rust 1.99.1. On Linux, first install
+Build with Rust 2024 tooling. CI uses Rust 1.101.0. On Linux, first install
 `pkg-config` and `libdbus-1-dev`.
 
 ```sh

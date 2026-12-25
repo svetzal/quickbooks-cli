@@ -104,8 +104,8 @@ On Linux, run them from a checkout with Git history
 using the project's Rust and D-Bus build prerequisites, Bash and Python 3.
 
 ```sh
-rustup run 1.99.1 cargo test --locked secrets::secret_service::tests
-rustup run 1.99.1 tools/credential-store-replay.sh
+rustup run 1.101.0 cargo test --locked secrets::secret_service::tests
+rustup run 1.101.0 tools/credential-store-replay.sh
 ```
 
 The replay runner extracts the legacy CLI source and lockfile from Git and
@@ -132,8 +132,8 @@ captures only `OpenSession` calls. The fixture temporarily unlocks the
 collection to inspect records and restores the lock before the next CLI call.
 
 ```sh
-rustup run 1.99.1 tools/credential-store-lab.sh 8907ff24e2fac48d6c1e588a27c6c32244df2dd6
-rustup run 1.99.1 tools/credential-store-lab.sh working-tree
+rustup run 1.101.0 tools/credential-store-lab.sh 8907ff24e2fac48d6c1e588a27c6c32244df2dd6
+rustup run 1.101.0 tools/credential-store-lab.sh working-tree
 ```
 
 The lab verified tagged precedence, fallback, in-place rotation, fresh writes,
